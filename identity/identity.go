@@ -20,12 +20,12 @@ import (
 )
 
 // Name of the agent key file in the state directory.
-const keyName = "machine.key"
+const keyName = "instance.key"
 
 // Files in the state directory.
 const (
-	certFile        = "machine.crt"     // DER agent certificate signed by the root.
-	machineFile     = "machine.id"      // Machine identifier.
+	certFile        = "instance.crt"    // DER agent certificate signed by the root.
+	instanceFile    = "instance.id"     // Instance identifier.
 	rootFile        = "root.crt"        // DER root certificate.
 	revocationsFile = "revocations.crl" // DER revocation list.
 )
@@ -43,7 +43,7 @@ const enrollCertLifetime = 365 * 24 * time.Hour
 type Identity struct {
 	dir        string               // State directory.
 	enrollment string               // Path of the enrollment data.
-	machine    trust.MachineID      // Identifier crux assigned to the machine.
+	instance   trust.InstanceID     // Identifier crux assigned to the instance.
 	key        ed25519.PrivateKey   // Agent key.
 	root       *x509.Certificate    // Root that anchors all trust.
 	mu         sync.RWMutex         // Guards the fields below.
@@ -93,7 +93,7 @@ func load(dir string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := loadMachineID(dir)
+	id, err := loadInstanceID(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -111,12 +111,12 @@ func load(dir string) (*Identity, error) {
 	}
 
 	return &Identity{
-		dir:     dir,
-		machine: id,
-		key:     key,
-		root:    root,
-		cert:    &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert},
-		crl:     crl,
+		dir:      dir,
+		instance: id,
+		key:      key,
+		root:     root,
+		cert:     &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert},
+		crl:      crl,
 	}, nil
 }
 
@@ -133,13 +133,13 @@ func loadKey(dir string) (ed25519.PrivateKey, error) {
 	return key, nil
 }
 
-// Reads and validates the machine identifier saved in dir.
-func loadMachineID(dir string) (trust.MachineID, error) {
-	data, err := os.ReadFile(filepath.Join(dir, machineFile))
+// Reads and validates the instance identifier saved in dir.
+func loadInstanceID(dir string) (trust.InstanceID, error) {
+	data, err := os.ReadFile(filepath.Join(dir, instanceFile))
 	if err != nil {
 		return "", crex.Wrap(ErrInvalidState, err)
 	}
-	id := trust.MachineID(data)
+	id := trust.InstanceID(data)
 	if err := id.Validate(); err != nil {
 		return "", err
 	}
@@ -191,7 +191,7 @@ func prepare(dir, enrollment string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmpl := trust.LeafTemplate(e.Machine.Name(), trust.ValidFor(enrollCertLifetime), x509.ExtKeyUsageServerAuth, e.Machine.Name())
+	tmpl := trust.LeafTemplate(e.Instance.Name(), trust.ValidFor(enrollCertLifetime), x509.ExtKeyUsageServerAuth, e.Instance.Name())
 	cert, err := trust.Sign(tmpl, nil, pub, key)
 	if err != nil {
 		return nil, err
@@ -200,7 +200,7 @@ func prepare(dir, enrollment string) (*Identity, error) {
 	return &Identity{
 		dir:        dir,
 		enrollment: enrollment,
-		machine:    e.Machine,
+		instance:   e.Instance,
 		key:        key,
 		root:       root,
 		cert:       &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert},
@@ -243,7 +243,7 @@ func (i *Identity) Proof(state tls.ConnectionState) (trust.Proof, error) {
 	token := i.token
 	i.mu.RUnlock()
 	if token == nil {
-		return trust.Proof{}, crex.Newf(ErrAlreadyEnrolled, "the agent on machine %q has no enrollment token", i.machine)
+		return trust.Proof{}, crex.Newf(ErrAlreadyEnrolled, "the agent on instance %q has no enrollment token", i.instance)
 	}
 	ekm, err := trust.Exporter(state)
 	if err != nil {
@@ -252,11 +252,11 @@ func (i *Identity) Proof(state tls.ConnectionState) (trust.Proof, error) {
 	return trust.TokenProof(token, ekm), nil
 }
 
-// Returns a DER certificate request for the agent key and the machine name.
+// Returns a DER certificate request for the agent key and the instance name.
 func (i *Identity) Request() ([]byte, error) {
 	return x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject:  pkix.Name{CommonName: i.machine.Name()},
-		DNSNames: []string{i.machine.Name()},
+		Subject:  pkix.Name{CommonName: i.instance.Name()},
+		DNSNames: []string{i.instance.Name()},
 	}, i.key)
 }
 
@@ -270,7 +270,7 @@ func (i *Identity) Install(der []byte) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.token == nil {
-		return crex.Newf(ErrAlreadyEnrolled, "the agent on machine %q already has a certificate", i.machine)
+		return crex.Newf(ErrAlreadyEnrolled, "the agent on instance %q already has a certificate", i.instance)
 	}
 
 	cert, err := x509.ParseCertificate(der)
@@ -278,13 +278,13 @@ func (i *Identity) Install(der []byte) error {
 		return crex.Wrap(ErrInvalidCert, err)
 	}
 	if !i.key.Public().(ed25519.PublicKey).Equal(cert.PublicKey) {
-		return crex.Newf(ErrInvalidCert, "certificate key does not match the agent key on machine %q", i.machine)
+		return crex.Newf(ErrInvalidCert, "certificate key does not match the agent key on instance %q", i.instance)
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(i.root)
 	chains, err := cert.Verify(x509.VerifyOptions{
 		Roots:     roots,
-		DNSName:   i.machine.Name(),
+		DNSName:   i.instance.Name(),
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	if err != nil {
@@ -329,7 +329,7 @@ func (i *Identity) UpdateRevocations(der []byte) error {
 	return nil
 }
 
-// Saves the key, certificate, machine identifier, root, and revocation list.
+// Saves the key, certificate, instance identifier, root, and revocation list.
 //
 // The certificate is written last, because its presence marks the agent as
 // enrolled.
@@ -346,7 +346,7 @@ func (i *Identity) save(cert *x509.Certificate) error {
 		data []byte
 	}{
 		{keyName, key},
-		{machineFile, []byte(i.machine)},
+		{instanceFile, []byte(i.instance)},
 		{rootFile, i.root.Raw},
 		{revocationsFile, i.crl.Raw},
 		{certFile, cert.Raw},

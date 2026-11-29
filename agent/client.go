@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -27,7 +29,11 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/cruciblehq/spec/agent"
+	"github.com/cruciblehq/spec/manifest"
+	"github.com/cruciblehq/spec/registry/cache"
 	"github.com/cruciblehq/utils-go/crex"
+	"github.com/cruciblehq/utils-go/file"
+	"github.com/cruciblehq/utils-go/retry"
 )
 
 // Containerd configuration.
@@ -60,23 +66,49 @@ const (
 // The agent, implemented on containerd.
 //
 // A Client works within the agent's containerd namespace, which holds the
-// agent's image store and containers. It is opened with [New] and must be
-// closed when no longer needed. It keeps its own containerd connection, so
+// agent's image store and build containers. Each blueprint lives in a namespace
+// of its own (see [Client.blueprintNamespace]). It is opened with [New] and must
+// be closed when no longer needed. It keeps its own containerd connection, so
 // calling any method after [Client.Close] results in undefined behaviour.
 // Containers are created with [Client.Load] and own all operations on their
 // writable snapshot.
 type Client struct {
-	conn      *containerd.Client // Containerd connection.
-	namespace string             // Containerd namespace for all operations on this client.
+	conn           *containerd.Client                  // Containerd connection.
+	namespace      string                              // Containerd namespace for images and build containers.
+	blueprintDir   string                              // Directory holding the record of each blueprint.
+	cache          *cache.Cache                        // Archive cache used when pulling services.
+	localResources bool                                // Whether services may be local resources.
+	restarts       retry.Strategy                      // Delay before each restart of a worker.
+	ctx            context.Context                     // Context that supervision runs under; ended by Close.
+	stop           context.CancelFunc                  // Ends ctx.
+	blueprintOps   sync.Mutex                          // Serialises applying, restoring, and destroying blueprints.
+	mu             sync.Mutex                          // Protects blueprints.
+	blueprints     map[manifest.BlueprintID]*blueprint // Blueprints on the node.
 }
 
 // Connects to the containerd socket at path and returns the agent.
 //
-// The usual path on the machine is [DefaultSocket]. All operations run in
-// namespace, and containers use runc v2 as the OCI runtime. Gives up connecting
-// after [connectTimeout] and returns [ErrConnect] on failure.
-func New(path, namespace string) (*Client, error) {
-	c, err := containerd.New(path,
+// The usual path on the node is [DefaultSocket]. Images and build containers
+// live in namespace, and containers use runc v2 as the OCI runtime.
+// blueprintDir holds the record of each blueprint so [Client.Restore] can run
+// them again, and cacheDir holds the archives of pulled services. Both are
+// created when missing, reachable only by the current user. The cache is
+// locked until [Client.Close]. localResources says whether services may be
+// local resources; an agent that serves untrusted clients refuses them, so no
+// request can make it read its own files. Gives up connecting after
+// [connectTimeout] and returns [ErrConnect] on failure.
+func New(path, namespace, blueprintDir, cacheDir string, localResources bool) (*Client, error) {
+	restarts, err := retry.NewExponential(minRestartDelay, 2, maxRestartDelay)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(blueprintDir, file.OwnerDirMode); err != nil {
+		return nil, crex.Wrap(ErrBlueprint, err)
+	}
+	if err := os.MkdirAll(cacheDir, file.OwnerDirMode); err != nil {
+		return nil, crex.Wrap(ErrPull, err)
+	}
+	conn, err := containerd.New(path,
 		containerd.WithDefaultNamespace(namespace),
 		containerd.WithDefaultRuntime(runcV2Runtime),
 		containerd.WithTimeout(connectTimeout),
@@ -84,17 +116,33 @@ func New(path, namespace string) (*Client, error) {
 	if err != nil {
 		return nil, crex.Wrap(ErrConnect, err)
 	}
-	return &Client{conn: c, namespace: namespace}, nil
+	archives, err := cache.Open(cacheDir)
+	if err != nil {
+		conn.Close()
+		return nil, crex.Wrap(ErrPull, err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	return &Client{
+		conn:           conn,
+		namespace:      namespace,
+		blueprintDir:   blueprintDir,
+		cache:          archives,
+		localResources: localResources,
+		restarts:       restarts,
+		ctx:            ctx,
+		stop:           stop,
+		blueprints:     make(map[manifest.BlueprintID]*blueprint),
+	}, nil
 }
 
-// Imports an OCI image archive into the agent's image store.
+// Imports an OCI image archive into an image store.
 //
-// The returned reference is a unique identifier within the agent's namespace
-// and can be passed to [Client.Load], [Client.Export], [Client.Extract],
-// [Client.Inspect], or [Client.Remove]. The archive must be in OCI tar format
-// as produced by [Client.Export]. When the archive holds several images, only
-// the first is returned. The image is unpacked so all layer snapshots exist.
-func (c *Client) Import(ctx context.Context, r io.Reader) (agent.ImageRef, error) {
+// The image goes into the agent's own store, and can be passed to
+// [Client.Load], [Client.Export], [Client.Extract], [Client.Inspect], or
+// [Client.Remove]. The archive must be in OCI tar format as produced by
+// [Client.Export]. When the archive holds several images, only the first is
+// returned. The image is unpacked so all layer snapshots exist.
+func (c *Client) Import(ctx context.Context, r io.Reader) (agent.ImageID, error) {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	imgs, err := c.conn.Import(ctx, r)
 	if err != nil {
@@ -114,7 +162,7 @@ func (c *Client) Import(ctx context.Context, r io.Reader) (agent.ImageRef, error
 		return "", crex.Wrap(ErrImport, err)
 	}
 
-	return agent.ImageRef(img.Name()), nil
+	return agent.ImageID(img.Name()), nil
 }
 
 // Exports the named image as an OCI tar archive.
@@ -122,7 +170,7 @@ func (c *Client) Import(ctx context.Context, r io.Reader) (agent.ImageRef, error
 // ref must be a reference returned by [Client.Import] or [Container.Commit].
 // The archive includes all layer blobs, manifests, and config descriptors and
 // can be re-imported via [Client.Import].
-func (c *Client) Export(ctx context.Context, ref agent.ImageRef, w io.Writer) error {
+func (c *Client) Export(ctx context.Context, ref agent.ImageID, w io.Writer) error {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	return c.conn.Export(ctx, w, imgarchive.WithImage(c.conn.ImageService(), string(ref)))
 }
@@ -134,7 +182,7 @@ func (c *Client) Export(ctx context.Context, ref agent.ImageRef, w io.Writer) er
 // through [path.Clean] before matching. Callers are responsible for resolving
 // path to its final form before calling. The returned [io.ReadCloser] must be
 // closed by the caller.
-func (c *Client) Extract(ctx context.Context, ref agent.ImageRef, path string) (io.ReadCloser, error) {
+func (c *Client) Extract(ctx context.Context, ref agent.ImageID, path string) (io.ReadCloser, error) {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	img, err := c.conn.GetImage(ctx, string(ref))
 	if err != nil {
@@ -150,10 +198,10 @@ func (c *Client) Extract(ctx context.Context, ref agent.ImageRef, path string) (
 // Returns the OCI image config for the named image.
 //
 // The returned [ocispec.ImageConfig] contains the execution defaults baked into
-// the image. [agent.Options] can override some of them when a command runs
+// the image. [agent.ExecOptions] can override some of them when a command runs
 // with [Container.Exec]. ref must be a reference returned by [Client.Import]
 // or [Container.Commit].
-func (c *Client) Inspect(ctx context.Context, ref agent.ImageRef) (ocispec.ImageConfig, error) {
+func (c *Client) Inspect(ctx context.Context, ref agent.ImageID) (ocispec.ImageConfig, error) {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	img, err := c.conn.GetImage(ctx, string(ref))
 	if err != nil {
@@ -171,7 +219,7 @@ func (c *Client) Inspect(ctx context.Context, ref agent.ImageRef) (ocispec.Image
 // ref must be a reference returned by [Client.Import] or [Container.Commit].
 // The caller is responsible for ensuring no containers are using the image
 // before removing it.
-func (c *Client) Remove(ctx context.Context, ref agent.ImageRef) error {
+func (c *Client) Remove(ctx context.Context, ref agent.ImageID) error {
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	return c.conn.ImageService().Delete(ctx, string(ref))
 }
@@ -180,12 +228,25 @@ func (c *Client) Remove(ctx context.Context, ref agent.ImageRef) error {
 //
 // ref must be a reference returned by [Client.Import] or [Container.Commit].
 // Allocates a persistent writable snapshot with the image as parent. opts
-// gives the OCI runtime spec the container starts from and whether it uses
-// the host network. The container is not started until [Container.Start] is
+// gives the OCI runtime spec, the environment, working directory, and user of
+// the main process, and whether it uses the host network. The container is not
+// started until [Container.Start] is
 // called. The container must be released by calling [Container.Destroy] when
 // no longer needed.
-func (c *Client) Load(ctx context.Context, ref agent.ImageRef, opts agent.Options) (agent.Container, error) {
-	ctx = namespaces.WithNamespace(ctx, c.namespace)
+func (c *Client) Load(ctx context.Context, ref agent.ImageID, opts agent.ExecOptions) (agent.Container, error) {
+	ctr, err := c.load(ctx, c.namespace, path.Join("/", c.namespace), ref, opts)
+	if err != nil {
+		return nil, err
+	}
+	return ctr, nil
+}
+
+// Creates a container from the image ref in namespace.
+//
+// The container's cgroup is created under cgroupParent when it starts. See
+// [Client.Load] for the rest.
+func (c *Client) load(ctx context.Context, namespace, cgroupParent string, ref agent.ImageID, opts agent.ExecOptions) (*Container, error) {
+	ctx = namespaces.WithNamespace(ctx, namespace)
 	img, err := c.conn.GetImage(ctx, string(ref))
 	if err != nil {
 		return nil, wrapContainerd(err)
@@ -214,14 +275,14 @@ func (c *Client) Load(ctx context.Context, ref agent.ImageRef, opts agent.Option
 	}
 
 	ctr := &Container{
-		conn:        c.conn,
-		namespace:   c.namespace,
-		leaseID:     lease.ID,
-		hostNetwork: opts.HostNetwork,
-		img:         img,
-		snapshotID:  snapshotID,
-		snapshotter: overlayfsSnapshotter,
-		oci:         opts.OCI,
+		conn:         c.conn,
+		namespace:    namespace,
+		cgroupParent: cgroupParent,
+		leaseID:      lease.ID,
+		img:          img,
+		snapshotID:   snapshotID,
+		snapshotter:  overlayfsSnapshotter,
+		opts:         opts,
 	}
 	return ctr, nil
 }
@@ -248,9 +309,14 @@ func (c *Client) Health(ctx context.Context) error {
 //
 // Container handles live only in memory, so after cruxd restarts nothing can
 // reach what an earlier run left behind. Running tasks are killed. Images and
-// their layers are kept.
+// their layers are kept. Blueprints live in other namespaces and are not affected.
 func (c *Client) Prune(ctx context.Context) error {
-	ctx = namespaces.WithNamespace(ctx, c.namespace)
+	return c.pruneNamespace(namespaces.WithNamespace(ctx, c.namespace))
+}
+
+// Removes every container, writable snapshot, and lease in the namespace of
+// ctx, killing running tasks.
+func (c *Client) pruneNamespace(ctx context.Context) error {
 	if err := c.pruneContainers(ctx); err != nil {
 		return err
 	}
@@ -315,11 +381,29 @@ func (c *Client) pruneSnapshots(ctx context.Context) error {
 	return nil
 }
 
-// Closes the client and releases the underlying containerd connection.
+// Stops supervising blueprints, then closes the archive cache and the
+// containerd connection.
 //
-// Does not affect images or running containers. After calling Close, the
-// Client must not be used again.
+// Does not affect images or running containers. Workers keep running without
+// supervision until [Client.Restore] starts them again from their images at the
+// next start. After calling Close, the Client must not be used again.
 func (c *Client) Close() error {
+	c.blueprintOps.Lock()
+	defer c.blueprintOps.Unlock()
+	c.stop()
+	c.mu.Lock()
+	running := make([]*blueprint, 0, len(c.blueprints))
+	for _, b := range c.blueprints {
+		running = append(running, b)
+	}
+	c.mu.Unlock()
+	for _, b := range running {
+		b.done.Wait()
+	}
+	if err := c.cache.Close(); err != nil {
+		c.conn.Close()
+		return crex.Wrap(ErrPull, err)
+	}
 	return c.conn.Close()
 }
 

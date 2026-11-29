@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
+	"github.com/cruciblehq/spec/manifest"
 	"github.com/cruciblehq/utils-go/codec"
 )
 
@@ -28,6 +29,34 @@ func TestClassifyNotStarted(t *testing.T) {
 	code, ok := classify(agent.ErrNotStarted)
 	if !ok || code != agent.ErrorCodePreconditionFailed {
 		t.Errorf("classify = (%q, %v), want (%q, true)", code, ok, agent.ErrorCodePreconditionFailed)
+	}
+}
+
+func TestClassifyInvalidApply(t *testing.T) {
+	code, ok := classify(agent.ErrInvalidApply)
+	if !ok || code != agent.ErrorCodeBadRequest {
+		t.Errorf("classify = (%q, %v), want (%q, true)", code, ok, agent.ErrorCodeBadRequest)
+	}
+}
+
+func TestClassifyInvalidBlueprintID(t *testing.T) {
+	code, ok := classify(manifest.ErrInvalidBlueprintID)
+	if !ok || code != agent.ErrorCodeBadRequest {
+		t.Errorf("classify = (%q, %v), want (%q, true)", code, ok, agent.ErrorCodeBadRequest)
+	}
+}
+
+func TestClassifyBlueprintChanged(t *testing.T) {
+	code, ok := classify(agent.ErrBlueprintChanged)
+	if !ok || code != agent.ErrorCodeConflict {
+		t.Errorf("classify = (%q, %v), want (%q, true)", code, ok, agent.ErrorCodeConflict)
+	}
+}
+
+func TestClassifyDigestMismatch(t *testing.T) {
+	code, ok := classify(agent.ErrDigestMismatch)
+	if !ok || code != agent.ErrorCodeConflict {
+		t.Errorf("classify = (%q, %v), want (%q, true)", code, ok, agent.ErrorCodeConflict)
 	}
 }
 

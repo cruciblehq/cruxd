@@ -34,7 +34,7 @@ func (f *fakeContainer) Stop(context.Context) error {
 	return f.err
 }
 
-func (f *fakeContainer) Exec(_ context.Context, stdout, _ io.Writer, _ string, _ agent.Options) (int, error) {
+func (f *fakeContainer) Exec(_ context.Context, stdout, _ io.Writer, _ string, _ agent.ExecOptions) (int, error) {
 	if f.err != nil {
 		return 0, f.err
 	}
@@ -57,7 +57,7 @@ func (f *fakeContainer) Inspect(context.Context) (agent.ImageConfig, error) {
 	return agent.ImageConfig{User: "container"}, nil
 }
 
-func (f *fakeContainer) Commit(context.Context, string) (agent.ImageRef, error) {
+func (f *fakeContainer) Commit(context.Context, string) (agent.ImageID, error) {
 	if f.err != nil {
 		return "", f.err
 	}
@@ -193,8 +193,8 @@ func TestCommit(t *testing.T) {
 	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCommit), agent.MediaTypeCommitRequest, agent.CommitRequest{ID: id, By: "me"})
 	var cr agent.CommitResponse
 	decodeBody(t, resp, &cr)
-	if cr.Ref != "img:committed" {
-		t.Errorf("ref = %q, want %q", cr.Ref, "img:committed")
+	if cr.Image != "img:committed" {
+		t.Errorf("ref = %q, want %q", cr.Image, "img:committed")
 	}
 }
 

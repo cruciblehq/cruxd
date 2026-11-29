@@ -37,7 +37,7 @@ func (s *Server) load(w http.ResponseWriter, r *http.Request) {
 		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid load request")
 		return
 	}
-	c, err := s.agent.Load(r.Context(), req.Ref, req.Options)
+	c, err := s.agent.Load(r.Context(), req.Image, req.Options)
 	if err != nil {
 		_ = s.failErr(w, err)
 		return
@@ -125,7 +125,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		_ = s.failErr(w, err)
 		return
 	}
-	_ = httpx.Write(w, agent.MediaTypeCommitResponse, agent.BodyFormat, http.StatusOK, agent.CommitResponse{Ref: ref})
+	_ = httpx.Write(w, agent.MediaTypeCommitResponse, agent.BodyFormat, http.StatusOK, agent.CommitResponse{Image: ref})
 }
 
 // Stores the pending configuration applied at the next commit.

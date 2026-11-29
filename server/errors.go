@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/cruciblehq/spec/agent"
+	"github.com/cruciblehq/spec/manifest"
 	"github.com/cruciblehq/utils-go/crex"
 	"github.com/cruciblehq/utils-go/httpx"
 )
@@ -49,6 +50,10 @@ func classify(err error) (agent.ErrorCode, bool) {
 		return agent.ErrorCodeConflict, true
 	case errors.Is(err, agent.ErrNotStarted):
 		return agent.ErrorCodePreconditionFailed, true
+	case errors.Is(err, agent.ErrInvalidApply), errors.Is(err, manifest.ErrInvalidBlueprintID), errors.Is(err, agent.ErrLocalResource):
+		return agent.ErrorCodeBadRequest, true
+	case errors.Is(err, agent.ErrBlueprintChanged), errors.Is(err, agent.ErrDigestMismatch):
+		return agent.ErrorCodeConflict, true
 	}
 	return "", false
 }

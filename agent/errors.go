@@ -12,6 +12,8 @@ var (
 	ErrNoImages  = crex.New("no images in archive")
 	ErrContainer = crex.New("container operation failed")
 	ErrInvalidID = crex.New("invalid user or group ID")
+	ErrBlueprint = crex.New("blueprint operation failed")
+	ErrPull      = crex.New("pull failed")
 )
 
 // Wraps a containerd error under [ErrContainer], tagging a missing resource so

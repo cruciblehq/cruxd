@@ -10,12 +10,12 @@ import (
 // HTTP handler serving the agent protocol.
 //
 // Until the agent is enrolled, only the enrollment endpoints are served.
-// After that, image operations go to the agent and container operations to
-// the live container (looked up from the registry). build is reported during
-// the handshake.
+// After that, image and blueprint operations go to the agent and container
+// operations to the live container (looked up from the registry). build is
+// reported during the handshake.
 type Server struct {
 	mux        *http.ServeMux // HTTP request multiplexer for routing endpoints.
-	agent      agent.Agent    // Agent that runs image and container operations.
+	agent      agent.Agent    // Agent that runs image, container, and blueprint operations.
 	identity   Identity       // Agent identity enrolled through the server.
 	build      Build          // Build identity reported during handshake.
 	containers *registry      // Live containers by handle.
@@ -23,7 +23,7 @@ type Server struct {
 
 // Creates a server for the agent protocol backed by a.
 //
-// a backs the image and container endpoints and identity the enrollment
+// a backs the image, container, and blueprint endpoints and identity the enrollment
 // endpoints. Both must be non-nil. build is reported during the handshake.
 func New(a agent.Agent, identity Identity, build Build) *Server {
 	s := &Server{
@@ -55,6 +55,12 @@ func New(a agent.Agent, identity Identity, build Build) *Server {
 	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointConfig), s.configure)
 	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointInspectContainer), s.inspectContainer)
 	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointDestroy), s.destroy)
+
+	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointApply), s.apply)
+	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointImportPackage), s.importPackage)
+	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointInspectBlueprint), s.inspectBlueprint)
+	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointListBlueprints), s.listBlueprints)
+	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointDestroyBlueprint), s.destroyBlueprint)
 
 	return s
 }

@@ -57,18 +57,18 @@ func (ca testCA) clientCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{leaf.Raw, ca.issuer.Raw}, PrivateKey: key}
 }
 
-func (ca testCA) signMachine(t *testing.T, csr *x509.CertificateRequest, id trust.MachineID) []byte {
+func (ca testCA) signInstance(t *testing.T, csr *x509.CertificateRequest, id trust.InstanceID) []byte {
 	t.Helper()
 	tmpl := trust.LeafTemplate(id.Name(), trust.ValidFor(trust.RootLifetime), x509.ExtKeyUsageServerAuth, id.Name())
 	return sign(t, tmpl, ca.root, csr.PublicKey.(ed25519.PublicKey), ca.rootKey).Raw
 }
 
-func writeEnrollment(t *testing.T, ca testCA, token []byte) (string, string, trust.MachineID) {
+func writeEnrollment(t *testing.T, ca testCA, token []byte) (string, string, trust.InstanceID) {
 	t.Helper()
 	dir := t.TempDir()
-	id := trust.NewMachineID()
+	id := trust.NewInstanceID()
 	data, err := codec.Encode(trust.Enrollment{
-		Machine:     id,
+		Instance:    id,
 		Root:        ca.root.Raw,
 		Revocations: ca.revocations(t, 1),
 		Token:       token,
@@ -123,7 +123,7 @@ func enrollSession(t *testing.T, ca testCA, id *Identity) (tls.ConnectionState, 
 	return c.ConnectionState(), server
 }
 
-func enroll(t *testing.T, ca testCA, id *Identity, machine trust.MachineID, token []byte) []byte {
+func enroll(t *testing.T, ca testCA, id *Identity, instance trust.InstanceID, token []byte) []byte {
 	t.Helper()
 	client, server := enrollSession(t, ca, id)
 	proof, err := id.Proof(server)
@@ -138,7 +138,7 @@ func enroll(t *testing.T, ca testCA, id *Identity, machine trust.MachineID, toke
 	if err != nil {
 		t.Fatalf("VerifyEnrollment() = %v", err)
 	}
-	return ca.signMachine(t, csr, machine)
+	return ca.signInstance(t, csr, instance)
 }
 
 func TestLoadNoEnrollment(t *testing.T) {
@@ -167,7 +167,7 @@ func TestLoadInvalidEnrollment(t *testing.T) {
 
 func TestLoadPreparesEnrollment(t *testing.T) {
 	ca := newTestCA(t)
-	state, enrollment, machine := writeEnrollment(t, ca, trust.NewToken())
+	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
 
 	id, err := Load(state, enrollment)
 	if err != nil {
@@ -189,21 +189,21 @@ func TestLoadPreparesEnrollment(t *testing.T) {
 	if err := leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature); err != nil {
 		t.Errorf("certificate is not signed by itself: %v", err)
 	}
-	if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != machine.Name() {
-		t.Errorf("DNSNames = %v, want [%s]", leaf.DNSNames, machine.Name())
+	if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != instance.Name() {
+		t.Errorf("DNSNames = %v, want [%s]", leaf.DNSNames, instance.Name())
 	}
 }
 
 func TestEnrollment(t *testing.T) {
 	ca := newTestCA(t)
 	token := trust.NewToken()
-	state, enrollment, machine := writeEnrollment(t, ca, token)
+	state, enrollment, instance := writeEnrollment(t, ca, token)
 	id, err := Load(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cert := enroll(t, ca, id, machine, token)
+	cert := enroll(t, ca, id, instance, token)
 	if err := id.Install(cert); err != nil {
 		t.Fatalf("Install() = %v, want nil", err)
 	}
@@ -214,7 +214,7 @@ func TestEnrollment(t *testing.T) {
 	if _, err := os.Stat(enrollment); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("enrollment data still exists, stat = %v", err)
 	}
-	info, err := os.Stat(filepath.Join(state, "machine.key"))
+	info, err := os.Stat(filepath.Join(state, "instance.key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,12 +240,12 @@ func TestEnrollment(t *testing.T) {
 func TestInstallTwice(t *testing.T) {
 	ca := newTestCA(t)
 	token := trust.NewToken()
-	state, enrollment, machine := writeEnrollment(t, ca, token)
+	state, enrollment, instance := writeEnrollment(t, ca, token)
 	id, err := Load(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert := enroll(t, ca, id, machine, token)
+	cert := enroll(t, ca, id, instance, token)
 	if err := id.Install(cert); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestInstallTwice(t *testing.T) {
 
 func TestInstallOtherKey(t *testing.T) {
 	ca := newTestCA(t)
-	state, enrollment, machine := writeEnrollment(t, ca, trust.NewToken())
+	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
 	id, err := Load(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestInstallOtherKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := id.Install(ca.signMachine(t, csr, machine)); !errors.Is(err, ErrInvalidCert) {
+	if err := id.Install(ca.signInstance(t, csr, instance)); !errors.Is(err, ErrInvalidCert) {
 		t.Errorf("Install() = %v, want %v", err, ErrInvalidCert)
 	}
 }
@@ -280,7 +280,7 @@ func TestInstallOtherKey(t *testing.T) {
 func TestInstallOtherRoot(t *testing.T) {
 	ca := newTestCA(t)
 	token := trust.NewToken()
-	state, enrollment, machine := writeEnrollment(t, ca, token)
+	state, enrollment, instance := writeEnrollment(t, ca, token)
 	id, err := Load(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestInstallOtherRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := id.Install(newTestCA(t).signMachine(t, csr, machine)); !errors.Is(err, ErrInvalidCert) {
+	if err := id.Install(newTestCA(t).signInstance(t, csr, instance)); !errors.Is(err, ErrInvalidCert) {
 		t.Errorf("Install() = %v, want %v", err, ErrInvalidCert)
 	}
 }
@@ -302,12 +302,12 @@ func TestInstallOtherRoot(t *testing.T) {
 func TestUpdateRevocations(t *testing.T) {
 	ca := newTestCA(t)
 	token := trust.NewToken()
-	state, enrollment, machine := writeEnrollment(t, ca, token)
+	state, enrollment, instance := writeEnrollment(t, ca, token)
 	id, err := Load(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := id.Install(enroll(t, ca, id, machine, token)); err != nil {
+	if err := id.Install(enroll(t, ca, id, instance, token)); err != nil {
 		t.Fatal(err)
 	}
 

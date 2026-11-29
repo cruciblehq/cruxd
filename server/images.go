@@ -9,7 +9,8 @@ import (
 	"github.com/cruciblehq/utils-go/mediatype"
 )
 
-// Imports the OCI archive in the data part of the request into the image store.
+// Imports the OCI archive in the data part of the request into the agent's
+// image store.
 func (s *Server) importImage(w http.ResponseWriter, r *http.Request) {
 	var req agent.ImportRequest
 	archive, err := httpx.ReadMultipart(r.Header.Get(httpx.HeaderContentType), r.Body, agent.MediaTypeImportRequest, agent.BodyFormat, &req, agent.MediaTypeImageArchive)
@@ -17,12 +18,12 @@ func (s *Server) importImage(w http.ResponseWriter, r *http.Request) {
 		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid import request")
 		return
 	}
-	ref, err := s.agent.Import(r.Context(), archive)
+	img, err := s.agent.Import(r.Context(), archive)
 	if err != nil {
 		_ = s.failErr(w, err)
 		return
 	}
-	_ = httpx.Write(w, agent.MediaTypeImportResponse, agent.BodyFormat, http.StatusOK, agent.ImportResponse{Ref: ref})
+	_ = httpx.Write(w, agent.MediaTypeImportResponse, agent.BodyFormat, http.StatusOK, agent.ImportResponse{Image: img})
 }
 
 // Exports the named image as an OCI archive in the data part of the response.
@@ -35,7 +36,7 @@ func (s *Server) exportImage(w http.ResponseWriter, r *http.Request) {
 	archive, pw := io.Pipe()
 	defer archive.Close()
 	go func() {
-		pw.CloseWithError(s.agent.Export(r.Context(), req.Ref, pw))
+		pw.CloseWithError(s.agent.Export(r.Context(), req.Image, pw))
 	}()
 	s.writeData(w, agent.MediaTypeExportResponse, agent.ExportResponse{}, agent.MediaTypeImageArchive, archive)
 }
@@ -47,7 +48,7 @@ func (s *Server) extractImage(w http.ResponseWriter, r *http.Request) {
 		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid extract request")
 		return
 	}
-	rc, err := s.agent.Extract(r.Context(), req.Ref, req.Path)
+	rc, err := s.agent.Extract(r.Context(), req.Image, req.Path)
 	if err != nil {
 		_ = s.failErr(w, err)
 		return
@@ -63,7 +64,7 @@ func (s *Server) inspectImage(w http.ResponseWriter, r *http.Request) {
 		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid inspect request")
 		return
 	}
-	cfg, err := s.agent.Inspect(r.Context(), req.Ref)
+	cfg, err := s.agent.Inspect(r.Context(), req.Image)
 	if err != nil {
 		_ = s.failErr(w, err)
 		return
@@ -78,7 +79,7 @@ func (s *Server) removeImage(w http.ResponseWriter, r *http.Request) {
 		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid remove request")
 		return
 	}
-	if err := s.agent.Remove(r.Context(), req.Ref); err != nil {
+	if err := s.agent.Remove(r.Context(), req.Image); err != nil {
 		_ = s.failErr(w, err)
 		return
 	}

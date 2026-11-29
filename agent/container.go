@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
-	"path/filepath"
+	"path"
 	"runtime"
 	"strconv"
 	"strings"
@@ -32,7 +32,7 @@ import (
 const (
 	defaultShell = "/bin/sh" // Shell used by default.
 
-	// DNS resolver configuration shared from the machine into containers on the
+	// DNS resolver configuration shared from the instance into containers on the
 	// host network.
 	resolvConfPath = "/etc/resolv.conf"
 
@@ -67,26 +67,28 @@ const (
 // container and snapshot are released by calling [Container.Destroy] when they
 // are no longer needed.
 type Container struct {
-	namespace   string                       // Containerd namespace for all operations.
-	leaseID     string                       // Lease protecting the snapshot and build content from GC.
-	hostNetwork bool                         // Whether the container uses the host network (a relaxation of the restrictive default).
-	conn        *containerd.Client           // Containerd connection borrowed from the creating Client.
-	img         containerd.Image             // Current base image.
-	config      *ocispec.ImageConfig         // OCI config override applied at Commit time; nil means use img's config.
-	snapshotID  string                       // Key of the active writable snapshot in the store.
-	snapshotter string                       // Snapshotter name ("overlayfs").
-	oci         specs.Spec                   // OCI runtime spec the container spec starts from.
-	mu          sync.Mutex                   // Serialises Start, Stop, Exec, and Copy calls.
-	ctr         containerd.Container         // Running container record; nil when stopped.
-	task        containerd.Task              // Running task (PID 1); nil when stopped.
-	exitCh      <-chan containerd.ExitStatus // Exit status channel from task.Wait; nil when stopped.
+	namespace    string                       // Containerd namespace for all operations.
+	cgroupParent string                       // Cgroup path the container's own cgroup is created under.
+	leaseID      string                       // Lease protecting the snapshot and build content from GC.
+	conn         *containerd.Client           // Containerd connection borrowed from the creating Client.
+	img          containerd.Image             // Current base image.
+	config       *ocispec.ImageConfig         // OCI config override applied at Commit time; nil means use img's config.
+	snapshotID   string                       // Key of the active writable snapshot in the store.
+	snapshotter  string                       // Snapshotter name ("overlayfs").
+	opts         agent.ExecOptions            // OCI runtime spec, process settings, and network the main process starts with.
+	mu           sync.Mutex                   // Serialises Start, Stop, Exec, and Copy calls.
+	ctr          containerd.Container         // Running container record; nil when stopped.
+	task         containerd.Task              // Running task (PID 1); nil when stopped.
+	exitCh       <-chan containerd.ExitStatus // Exit status channel from task.Wait; nil when stopped.
 }
 
 // Starts the container's main process.
 //
 // The process command is derived from the image's Entrypoint and Cmd fields.
 // If the image has neither, a command that only keeps the container alive runs
-// instead, so commands can still run with [Container.Exec]. The container must
+// instead, so commands can still run with [Container.Exec]. The environment,
+// working directory, and user from the container's options apply to the main
+// process. The container must
 // not already be running; a second call returns an error. Use [Container.Stop]
 // to terminate the process and [Container.Destroy] to release all resources.
 func (c *Container) Start(ctx context.Context) error {
@@ -130,12 +132,13 @@ func (c *Container) Start(ctx context.Context) error {
 // of what the container is used for.
 func (c *Container) specOpts(id string) []oci.SpecOpts {
 	opts := []oci.SpecOpts{
-		baseSpecOpt(c.oci),
+		baseSpecOpt(c.opts.OCI),
 		oci.WithImageConfig(c.img),
-		withContainerdFields(c.namespace, id),
+		withContainerdFields(path.Join(c.cgroupParent, id)),
 		withKeepAliveArgs(),
+		withProcessOptions(c.opts),
 	}
-	if c.hostNetwork {
+	if c.opts.HostNetwork {
 		opts = append(opts, oci.WithHostNamespace(specs.NetworkNamespace), withResolvConf())
 	}
 	return opts
@@ -179,21 +182,33 @@ func (c *Container) Stop(ctx context.Context) error {
 	}
 
 	cleanupCtx := namespaces.WithNamespace(context.WithoutCancel(ctx), c.namespace)
-	_ = task.Kill(cleanupCtx, syscall.SIGTERM)
+	if err := terminate(cleanupCtx, task, exitCh); err != nil {
+		return err
+	}
+	if err := ctr.Delete(cleanupCtx); err != nil && !errdefs.IsNotFound(err) {
+		return wrapContainerd(err)
+	}
+	return nil
+}
 
-	stopCtx, cancel := context.WithTimeout(cleanupCtx, stopGraceTimeout)
+// Stops task and deletes it.
+//
+// Sends SIGTERM and waits up to [stopGraceTimeout] for exitCh to report the
+// exit before sending SIGKILL. A task that has already exited is only
+// deleted. ctx should not be cancelled while the task stops.
+func terminate(ctx context.Context, task containerd.Task, exitCh <-chan containerd.ExitStatus) error {
+	_ = task.Kill(ctx, syscall.SIGTERM)
+
+	stopCtx, cancel := context.WithTimeout(ctx, stopGraceTimeout)
 	defer cancel()
 	select {
 	case <-exitCh:
 	case <-stopCtx.Done():
-		_ = task.Kill(cleanupCtx, syscall.SIGKILL)
+		_ = task.Kill(ctx, syscall.SIGKILL)
 		<-exitCh
 	}
 
-	if _, err := task.Delete(cleanupCtx); err != nil && !errdefs.IsNotFound(err) {
-		return wrapContainerd(err)
-	}
-	if err := ctr.Delete(cleanupCtx); err != nil && !errdefs.IsNotFound(err) {
+	if _, err := task.Delete(ctx); err != nil && !errdefs.IsNotFound(err) {
 		return wrapContainerd(err)
 	}
 	return nil
@@ -208,7 +223,7 @@ func (c *Container) Stop(ctx context.Context) error {
 // subsequent [Container.Exec] and [Container.Copy] calls. A non-zero exit code
 // is a normal result. The error is reserved for a command that could not be
 // run or waited on.
-func (c *Container) Exec(ctx context.Context, stdout, stderr io.Writer, command string, opts agent.Options) (int, error) {
+func (c *Container) Exec(ctx context.Context, stdout, stderr io.Writer, command string, opts agent.ExecOptions) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -313,7 +328,7 @@ func (c *Container) Configure(_ context.Context, cfg ocispec.ImageConfig) error 
 // configuration. The reference can be passed to [Client.Load], [Client.Export],
 // [Client.Extract], or [Client.Remove]. The live container is not affected.
 // Records a history entry using by as the creator and the current time.
-func (c *Container) Commit(ctx context.Context, by string) (agent.ImageRef, error) {
+func (c *Container) Commit(ctx context.Context, by string) (agent.ImageID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -330,13 +345,13 @@ func (c *Container) Commit(ctx context.Context, by string) (agent.ImageRef, erro
 	}
 	if usage.Size == 0 {
 		if c.config == nil {
-			return agent.ImageRef(c.img.Name()), nil
+			return agent.ImageID(c.img.Name()), nil
 		}
 		ref, err := configureImage(ctx, c.conn, c.img, *c.config, by)
-		return agent.ImageRef(ref), err
+		return agent.ImageID(ref), err
 	}
 	ref, err := commitSnapshotDiff(ctx, c.conn, c.img, c.snapshotID, c.snapshotter, c.config, by)
-	return agent.ImageRef(ref), err
+	return agent.ImageID(ref), err
 }
 
 // Stops the container if it is running, then removes its writable snapshot
@@ -385,7 +400,7 @@ func (c *Container) Inspect(ctx context.Context) (ocispec.ImageConfig, error) {
 // Runs command as a new process in the running task and returns its exit code.
 //
 // Output streams live to stdout and stderr. A nil writer discards its stream.
-func (c *Container) runExec(ctx context.Context, stdout, stderr io.Writer, command string, opts *agent.Options) (int, error) {
+func (c *Container) runExec(ctx context.Context, stdout, stderr io.Writer, command string, opts *agent.ExecOptions) (int, error) {
 	execID := fmt.Sprintf("%s-%s", rand.Text(), execIDSuffix)
 	if stdout == nil {
 		stdout = io.Discard
@@ -454,7 +469,7 @@ func waitExec(ctx context.Context, process containerd.Process, exitCh <-chan con
 //
 // Overrides args, env, workdir, and user from command and opts. Returns an
 // error when the user does not parse.
-func buildExecProcess(base *specs.Spec, command string, opts *agent.Options) (*specs.Process, error) {
+func buildExecProcess(base *specs.Spec, command string, opts *agent.ExecOptions) (*specs.Process, error) {
 	proc := *base.Process
 	proc.Terminal = false
 
@@ -464,12 +479,20 @@ func buildExecProcess(base *specs.Spec, command string, opts *agent.Options) (*s
 	}
 	proc.Args = []string{shell, "-c", command}
 
+	if err := applyProcessOptions(&proc, opts); err != nil {
+		return nil, err
+	}
+	return &proc, nil
+}
+
+// Applies the environment, working directory, and user of opts to proc.
+//
+// Environment entries from opts win over those in proc. An empty working
+// directory or user leaves proc unchanged. Returns an error when the user does
+// not parse.
+func applyProcessOptions(proc *specs.Process, opts *agent.ExecOptions) error {
 	if len(opts.Env) > 0 {
-		env := make([]string, 0, len(opts.Env))
-		for k, v := range opts.Env {
-			env = append(env, fmt.Sprintf("%s=%s", k, v))
-		}
-		proc.Env = mergeEnv(proc.Env, env)
+		proc.Env = mergeEnv(proc.Env, envList(opts.Env))
 	}
 
 	if opts.Workdir != "" {
@@ -479,15 +502,22 @@ func buildExecProcess(base *specs.Spec, command string, opts *agent.Options) (*s
 	if opts.User != "" {
 		uid, gid, err := parseUserSpec(opts.User)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		proc.User.UID = uid
 		if gid != nil {
 			proc.User.GID = *gid
 		}
 	}
+	return nil
+}
 
-	return &proc, nil
+// Applies the environment, working directory, and user of opts to the main
+// process of the spec.
+func withProcessOptions(opts agent.ExecOptions) oci.SpecOpts {
+	return func(_ context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
+		return applyProcessOptions(s.Process, &opts)
+	}
 }
 
 // Parses a user spec in "uid" or "uid:gid" format.
@@ -581,7 +611,7 @@ func withResolvConf() oci.SpecOpts {
 }
 
 // Copies src into the blank spec produced by [containerd.WithNewSpec] so the
-// OCI runtime spec from [agent.Options] becomes the starting point for the
+// OCI runtime spec from [agent.ExecOptions] becomes the starting point for the
 // full container spec.
 //
 // Top-level pointer fields (Root, Process, Linux) are shallow-copied into new
@@ -607,10 +637,10 @@ func applyOCISpec(src specs.Spec) oci.SpecOpts {
 
 // Sets the two spec fields only containerd knows: the rootfs path (always
 // "rootfs" under containerd's overlayfs snapshotter) and the cgroup path.
-func withContainerdFields(ns, id string) oci.SpecOpts {
+func withContainerdFields(cgroupsPath string) oci.SpecOpts {
 	return func(_ context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
 		s.Root.Path = rootfsPath
-		s.Linux.CgroupsPath = filepath.Join("/", ns, id)
+		s.Linux.CgroupsPath = cgroupsPath
 		return nil
 	}
 }

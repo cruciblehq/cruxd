@@ -17,12 +17,12 @@ func TestImageOps(t *testing.T) {
 	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointImport), agent.MediaTypeImportRequest, agent.ImportRequest{}, agent.MediaTypeImageArchive, "archive")
 	var ir agent.ImportResponse
 	decodeBody(t, resp, &ir)
-	if ir.Ref != "img:imported" {
-		t.Errorf("import ref = %q", ir.Ref)
+	if ir.Image != "img:imported" {
+		t.Errorf("import ref = %q", ir.Image)
 	}
 
 	resp = post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointInspect), agent.MediaTypeInspectImageRequest,
-		agent.InspectImageRequest{Ref: "img:imported"})
+		agent.InspectImageRequest{Image: "img:imported"})
 	var iresp agent.InspectImageResponse
 	decodeBody(t, resp, &iresp)
 	if iresp.Config.User != "image" {
@@ -35,7 +35,7 @@ func TestExport(t *testing.T) {
 	defer srv.Close()
 
 	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExport), agent.MediaTypeExportRequest,
-		agent.ExportRequest{Ref: "img:x"})
+		agent.ExportRequest{Image: "img:x"})
 	var er agent.ExportResponse
 	if data := readData(t, resp, agent.MediaTypeExportResponse, &er, agent.MediaTypeImageArchive); data != "archive" {
 		t.Errorf("data = %q, want %q", data, "archive")
@@ -47,7 +47,7 @@ func TestExtract(t *testing.T) {
 	defer srv.Close()
 
 	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExtract), agent.MediaTypeExtractRequest,
-		agent.ExtractRequest{Ref: "img:x", Path: "/p"})
+		agent.ExtractRequest{Image: "img:x", Path: "/p"})
 	var er agent.ExtractResponse
 	if data := readData(t, resp, agent.MediaTypeExtractResponse, &er, agent.MediaTypeFileTree); data != "tar" {
 		t.Errorf("data = %q, want %q", data, "tar")
@@ -59,7 +59,7 @@ func TestRemove(t *testing.T) {
 	defer srv.Close()
 
 	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointRemove), agent.MediaTypeRemoveRequest,
-		agent.RemoveRequest{Ref: "img:x"})
+		agent.RemoveRequest{Image: "img:x"})
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200", resp.StatusCode)

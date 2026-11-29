@@ -4,9 +4,9 @@ import (
 	"github.com/cruciblehq/spec/agent"
 )
 
-// Default containerd socket and namespace on the machine.
+// Default containerd socket and namespace on the node.
 const (
-	DefaultSocket    = "/run/containerd/containerd.sock" // Containerd socket on the machine.
+	DefaultSocket    = "/run/containerd/containerd.sock" // Containerd socket on the node.
 	DefaultNamespace = "crux"                            // Containerd namespace for all agent operations.
 )
 

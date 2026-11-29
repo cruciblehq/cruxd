@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -46,12 +47,41 @@ func port() string {
 
 // Environment variable holding the path of the enrollment data.
 //
-// Whoever provisions the machine writes the data and sets this. When it is
+// Whoever provisions the instance writes the data and sets this. When it is
 // unset, the agent has no enrollment data.
 const envEnrollment = "CRUXD_ENROLLMENT"
 
+// Environment variable that, when true, makes the agent refuse local
+// resources.
+//
+// Instances that serve requests Crucible does not fully trust set it, so no
+// request can make the agent read files on the instance.
+const envNoLocalResources = "CRUXD_NO_LOCAL_RESOURCES"
+
+// Whether [envNoLocalResources] allows local resources.
+//
+// Returns an error when the variable is set to something other than a
+// boolean.
+func localResources() (bool, error) {
+	v := os.Getenv(envNoLocalResources)
+	if v == "" {
+		return true, nil
+	}
+	refuse, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, err
+	}
+	return !refuse, nil
+}
+
 // Directory holding the agent identity once enrolled.
 const stateDir = "/var/lib/cruxd"
+
+// Subdirectories of [stateDir] the agent keeps its blueprints and archives in.
+const (
+	blueprintDir = "blueprints" // Record of each blueprint.
+	cacheDir     = "cache"      // Archives of pulled services.
+)
 
 // Loads the agent identity, starts the agent on containerd, and serves the
 // agent protocol until interrupted.
@@ -67,14 +97,23 @@ func main() {
 		logger.Info("agent is not enrolled, serving enrollment only")
 	}
 
-	client, err := agent.New(agent.DefaultSocket, agent.DefaultNamespace)
+	allowLocal, err := localResources()
 	if err != nil {
-		logger.Error("failed to connect to containerd", "socket", agent.DefaultSocket, "error", err)
+		logger.Error("invalid setting", "variable", envNoLocalResources, "error", err)
+		os.Exit(1)
+	}
+	client, err := agent.New(agent.DefaultSocket, agent.DefaultNamespace, filepath.Join(stateDir, blueprintDir), filepath.Join(stateDir, cacheDir), allowLocal)
+	if err != nil {
+		logger.Error("failed to start the agent", "socket", agent.DefaultSocket, "error", err)
 		os.Exit(1)
 	}
 	defer client.Close()
 	if err := client.Prune(context.Background()); err != nil {
 		logger.Error("failed to remove containers left by an earlier run", "error", err)
+		os.Exit(1)
+	}
+	if err := client.Restore(context.Background()); err != nil {
+		logger.Error("failed to restore blueprints", "error", err)
 		os.Exit(1)
 	}
 

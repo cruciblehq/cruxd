@@ -1,8 +1,20 @@
 package agent
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
+
+// Returns env as "KEY=value" entries, sorted by key.
+func envList(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		out = append(out, fmt.Sprintf("%s=%s", k, env[k]))
+	}
+	return out
+}
 
 // Merges base environment variables with overrides, caller values winning.
 //
