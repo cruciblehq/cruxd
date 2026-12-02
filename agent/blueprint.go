@@ -111,7 +111,8 @@ func (c *Client) StartBlueprint(ctx context.Context, id manifest.BlueprintID) er
 	if c.isStarted(b) {
 		return crex.Newf(agent.ErrBlueprintStarted, "blueprint %q is started", id)
 	}
-	supervision, cancel := context.WithCancel(c.ctx)
+	// Supervision outlives the request; it ends with StopBlueprint or Close.
+	supervision, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	b.cancel = cancel
 	for _, rp := range b.replicas {
 		for _, w := range rp.workers {
@@ -250,30 +251,39 @@ func (c *Client) Restore(ctx context.Context) error {
 	}
 
 	for i, b := range restored {
-		for _, s := range b.info.Services {
-			if err := c.serviceImage(ctx, b, s, pullToken{}); err != nil {
-				slog.Error("image of restored service is missing", "blueprint", b.id, "service", s.ID, "error", err)
-			}
-		}
-		c.mu.Lock()
-		c.blueprints[b.id] = b
-		c.mu.Unlock()
-		if !records[i].Started {
-			continue
-		}
-		supervision, cancel := context.WithCancel(c.ctx)
-		b.cancel = cancel
-		for _, rp := range b.replicas {
-			for _, w := range rp.workers {
-				if err := c.startWorker(ctx, b, rp, w); err != nil {
-					slog.Error("worker of restored blueprint did not start", "blueprint", b.id, "service", rp.desc.Service, "replica", rp.desc.ID, "worker", w.desc.Name, "error", err)
-				}
-			}
-		}
-		c.setStarted(b, true)
-		c.supervise(supervision, b)
+		c.restoreBlueprint(ctx, b, records[i].Started)
 	}
 	return nil
+}
+
+// Puts the images of b back in its store, registers b, and starts it when
+// started is true.
+//
+// Failures are logged rather than returned: a missing image is pulled again
+// later, and a worker that fails to start is retried like one that exits.
+func (c *Client) restoreBlueprint(ctx context.Context, b *blueprint, started bool) {
+	for _, s := range b.info.Services {
+		if err := c.serviceImage(ctx, b, s, pullToken{}); err != nil {
+			slog.Error("image of restored service is missing", "blueprint", b.id, "service", s.ID, "error", err)
+		}
+	}
+	c.mu.Lock()
+	c.blueprints[b.id] = b
+	c.mu.Unlock()
+	if !started {
+		return
+	}
+	supervision, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	b.cancel = cancel
+	for _, rp := range b.replicas {
+		for _, w := range rp.workers {
+			if err := c.startWorker(ctx, b, rp, w); err != nil {
+				slog.Error("worker of restored blueprint did not start", "blueprint", b.id, "service", rp.desc.Service, "replica", rp.desc.ID, "worker", w.desc.Name, "error", err)
+			}
+		}
+	}
+	c.setStarted(b, true)
+	c.supervise(supervision, b)
 }
 
 // Returns blueprint id described by info, not started.

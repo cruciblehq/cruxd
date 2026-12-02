@@ -21,7 +21,6 @@ func testClient(t *testing.T) *Client {
 		namespace:    DefaultNamespace,
 		blueprintDir: t.TempDir(),
 		restarts:     restarts,
-		ctx:          context.Background(),
 		containers:   make(map[agent.ContainerID]*container),
 		blueprints:   make(map[manifest.BlueprintID]*blueprint),
 	}

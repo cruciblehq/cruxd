@@ -50,8 +50,6 @@ type Client struct {
 	cache          *cache.Cache                        // Archive cache used when pulling services.
 	localResources bool                                // Whether services may be local resources.
 	restarts       retry.Strategy                      // Delay before each restart of a worker.
-	ctx            context.Context                     // Context that supervision runs under; ended by Close.
-	stop           context.CancelFunc                  // Ends ctx.
 	blueprintOps   sync.Mutex                          // Serializes creating, starting, stopping, restoring, and removing blueprints.
 	mu             sync.Mutex                          // Protects containers, blueprints, and whether each blueprint is started.
 	containers     map[agent.ContainerID]*container    // Containers created with [Client.CreateContainer].
@@ -94,7 +92,6 @@ func New(path, namespace, blueprintDir, cacheDir string, localResources bool) (*
 		conn.Close()
 		return nil, crex.Wrap(ErrPull, err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
 	return &Client{
 		conn:           conn,
 		namespace:      namespace,
@@ -102,8 +99,6 @@ func New(path, namespace, blueprintDir, cacheDir string, localResources bool) (*
 		cache:          archives,
 		localResources: localResources,
 		restarts:       restarts,
-		ctx:            ctx,
-		stop:           stop,
 		containers:     make(map[agent.ContainerID]*container),
 		blueprints:     make(map[manifest.BlueprintID]*blueprint),
 	}, nil
@@ -144,7 +139,6 @@ func (c *Client) Close() error {
 	}
 	c.blueprintOps.Lock()
 	defer c.blueprintOps.Unlock()
-	c.stop()
 	c.mu.Lock()
 	all := make([]*blueprint, 0, len(c.blueprints))
 	for _, b := range c.blueprints {
@@ -152,6 +146,9 @@ func (c *Client) Close() error {
 	}
 	c.mu.Unlock()
 	for _, b := range all {
+		if b.cancel != nil {
+			b.cancel()
+		}
 		b.done.Wait()
 	}
 	if err := c.cache.Close(); err != nil {
