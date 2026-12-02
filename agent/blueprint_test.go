@@ -3,34 +3,16 @@ package agent
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/cruciblehq/spec/agent"
 	"github.com/cruciblehq/spec/manifest"
-	"github.com/cruciblehq/utils-go/retry"
 )
 
-func testClient(t *testing.T, ctx context.Context) *Client {
-	t.Helper()
-	restarts, err := retry.NewConstant(time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &Client{
-		namespace:    DefaultNamespace,
-		blueprintDir: t.TempDir(),
-		restarts:     restarts,
-		ctx:          ctx,
-		blueprints:   make(map[manifest.BlueprintID]*blueprint),
-	}
-}
+var testBlueprintID = manifest.BlueprintID{Name: "acme/shop", Version: "1.2.3"}
 
-func testRequest() agent.ApplyRequest {
-	return agent.ApplyRequest{
-		Blueprint:    manifest.BlueprintID{Name: "acme/shop", Version: "1.2.3"},
+func testInfo() agent.BlueprintInfo {
+	return agent.BlueprintInfo{
 		Compute:      "c1",
 		Services:     []manifest.Ref{{ID: "api", Ref: "acme/api 1.0.0 sha256:abc"}},
 		Environments: map[string]manifest.Environment{"prod": {ID: "prod", Variables: map[string]string{"KEY": "value"}}},
@@ -46,152 +28,201 @@ func testRequest() agent.ApplyRequest {
 	}
 }
 
-func TestBlueprintNamespace(t *testing.T) {
-	c := testClient(t, context.Background())
-	ns, err := c.blueprintNamespace(manifest.BlueprintID{Name: "acme/shop", Version: "1.2.3"})
+func addBlueprint(t *testing.T, c *Client, started bool) *blueprint {
+	t.Helper()
+	b, err := c.newBlueprint(testBlueprintID, testInfo(), map[string]agent.ImageID{"api": "sha256:def"})
 	if err != nil {
-		t.Fatalf("blueprintNamespace() = %v", err)
+		t.Fatal(err)
 	}
-	if ns != "crux.acme.shop.1.2.3" {
-		t.Errorf("blueprintNamespace() = %q, want %q", ns, "crux.acme.shop.1.2.3")
-	}
-}
-
-func TestBlueprintNamespacePrerelease(t *testing.T) {
-	c := testClient(t, context.Background())
-	ns, err := c.blueprintNamespace(manifest.BlueprintID{Name: "acme/api", Version: "1.2.3-rc.1"})
-	if err != nil {
-		t.Fatalf("blueprintNamespace() = %v", err)
-	}
-	if ns != "crux.acme.api.1.2.3-rc.1" {
-		t.Errorf("blueprintNamespace() = %q, want %q", ns, "crux.acme.api.1.2.3-rc.1")
-	}
-}
-
-func TestBlueprintNamespaceRejectsInvalidBlueprint(t *testing.T) {
-	c := testClient(t, context.Background())
-	_, err := c.blueprintNamespace(manifest.BlueprintID{Name: "../escape", Version: "1.0.0"})
-	if !errors.Is(err, manifest.ErrInvalidBlueprintID) {
-		t.Errorf("blueprintNamespace() = %v, want %v", err, manifest.ErrInvalidBlueprintID)
-	}
-}
-
-func TestBlueprintNamespaceRejectsLongName(t *testing.T) {
-	c := testClient(t, context.Background())
-	c.namespace = "a-namespace-long-enough-to-push-the-joined-name-past-the-limit"
-	_, err := c.blueprintNamespace(manifest.BlueprintID{Name: "acme/a123456789b123456789c123456789", Version: "1.0.0"})
-	if !errors.Is(err, ErrBlueprint) {
-		t.Errorf("blueprintNamespace() = %v, want %v", err, ErrBlueprint)
-	}
+	b.started = started
+	c.blueprints[testBlueprintID] = b
+	return b
 }
 
 func TestNewBlueprintLayout(t *testing.T) {
-	c := testClient(t, context.Background())
-	b, err := c.newBlueprint(testRequest())
+	c := testClient(t)
+	b, err := c.newBlueprint(testBlueprintID, testInfo(), nil)
 	if err != nil {
 		t.Fatalf("newBlueprint() = %v", err)
 	}
 	if b.namespace != "crux.acme.shop.1.2.3" {
 		t.Errorf("namespace = %q, want %q", b.namespace, "crux.acme.shop.1.2.3")
 	}
-	if len(b.replicas) != 1 || b.replicas[0].cgroup != "/crux.acme.shop.1.2.3/s1" {
-		t.Fatalf("replicas = %v, want one in cgroup %q", b.replicas, "/crux.acme.shop.1.2.3/s1")
+	if b.started {
+		t.Error("started = true, want false")
+	}
+	if len(b.replicas) != 1 {
+		t.Fatalf("replicas = %d, want 1", len(b.replicas))
+	}
+	if b.replicas[0].cgroup != "/crux.acme.shop.1.2.3/s1" {
+		t.Errorf("cgroup = %q, want %q", b.replicas[0].cgroup, "/crux.acme.shop.1.2.3/s1")
 	}
 	w := b.replicas[0].workers[0]
-	if w.image != "crucible/service/api" {
-		t.Errorf("worker image = %q, want %q", w.image, "crucible/service/api")
+	if w.opts.Env["KEY"] != "value" {
+		t.Errorf("worker env KEY = %q, want %q", w.opts.Env["KEY"], "value")
 	}
-	if w.opts.Env["KEY"] != "value" || !w.opts.HostNetwork {
-		t.Errorf("worker options = %+v, want the environment and the host network", w.opts)
-	}
-}
-
-func TestNewBlueprintEndsWithClient(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	c := testClient(t, ctx)
-	b, err := c.newBlueprint(testRequest())
-	if err != nil {
-		t.Fatalf("newBlueprint() = %v", err)
-	}
-	cancel()
-	if b.ctx.Err() == nil {
-		t.Error("blueprint context is still active after the client context ended")
+	if !w.opts.HostNetwork {
+		t.Error("worker HostNetwork = false, want true")
 	}
 }
 
-func TestBlueprintStatus(t *testing.T) {
-	c := testClient(t, context.Background())
-	b, err := c.newBlueprint(testRequest())
+func TestNewBlueprintKeepsImages(t *testing.T) {
+	c := testClient(t)
+	imgs := map[string]agent.ImageID{"api": "sha256:def"}
+	b, err := c.newBlueprint(testBlueprintID, testInfo(), imgs)
 	if err != nil {
 		t.Fatalf("newBlueprint() = %v", err)
 	}
+	if b.images["api"] != "sha256:def" {
+		t.Errorf("images[api] = %q, want %q", b.images["api"], "sha256:def")
+	}
+	b.images["api"] = "sha256:other"
+	if imgs["api"] != "sha256:def" {
+		t.Errorf("caller images[api] = %q, want %q", imgs["api"], "sha256:def")
+	}
+}
+
+func TestNewBlueprintRejectsInvalidID(t *testing.T) {
+	c := testClient(t)
+	_, err := c.newBlueprint(manifest.BlueprintID{Name: "shop", Version: "1.0.0"}, testInfo(), nil)
+	if !errors.Is(err, manifest.ErrInvalidBlueprintID) {
+		t.Errorf("newBlueprint() = %v, want %v", err, manifest.ErrInvalidBlueprintID)
+	}
+}
+
+func TestBlueprintState(t *testing.T) {
+	c := testClient(t)
+	b := addBlueprint(t, c, true)
 	b.replicas[0].workers[0].running = true
 	b.replicas[0].workers[0].restarts = 2
 
-	st := b.status()
-	if st.Blueprint != b.request.Blueprint || len(st.Replicas) != 1 {
-		t.Fatalf("status = %+v, want one replica of blueprint %v", st, b.request.Blueprint)
+	st := b.state(true)
+	if st.ID != testBlueprintID {
+		t.Errorf("ID = %v, want %v", st.ID, testBlueprintID)
+	}
+	if !st.Started {
+		t.Error("Started = false, want true")
+	}
+	if len(st.Replicas) != 1 {
+		t.Fatalf("replicas = %d, want 1", len(st.Replicas))
 	}
 	rs := st.Replicas[0]
-	if rs.Service != "api" || rs.Slice != "s1" || len(rs.Workers) != 1 {
-		t.Fatalf("replica status = %+v, want one worker of api in s1", rs)
+	if rs.ID != "api-7f3k" || rs.Service != "api" || rs.Slice != "s1" {
+		t.Errorf("replica = %+v, want api-7f3k of api in s1", rs)
 	}
-	if ws := rs.Workers[0]; !ws.Running || ws.Restarts != 2 || ws.Image != "crucible/service/api" {
-		t.Errorf("worker status = %+v, want running with 2 restarts", ws)
+	if len(rs.Workers) != 1 {
+		t.Fatalf("workers = %d, want 1", len(rs.Workers))
 	}
-}
-
-func TestApplyRejectsInvalidRequest(t *testing.T) {
-	c := testClient(t, context.Background())
-	req := testRequest()
-	req.Compute = ""
-	if err := c.Apply(context.Background(), req); !errors.Is(err, agent.ErrInvalidApply) {
-		t.Errorf("Apply() = %v, want %v", err, agent.ErrInvalidApply)
+	ws := rs.Workers[0]
+	if ws.Name != "main" || ws.Image != "sha256:def" || !ws.Running || ws.Restarts != 2 {
+		t.Errorf("worker = %+v, want main running sha256:def with 2 restarts", ws)
 	}
 }
 
-func TestApplySameRequestDoesNothing(t *testing.T) {
-	c := testClient(t, context.Background())
-	b, err := c.newBlueprint(testRequest())
+func TestBlueprintRecord(t *testing.T) {
+	c := testClient(t)
+	b := addBlueprint(t, c, false)
+	rec := b.record(true)
+	if rec.ID != testBlueprintID {
+		t.Errorf("ID = %v, want %v", rec.ID, testBlueprintID)
+	}
+	if !rec.Started {
+		t.Error("Started = false, want true")
+	}
+	if rec.Images["api"] != "sha256:def" {
+		t.Errorf("Images[api] = %q, want %q", rec.Images["api"], "sha256:def")
+	}
+}
+
+func TestBlueprintNotFound(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.blueprint(testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotFound) {
+		t.Errorf("blueprint() = %v, want %v", err, agent.ErrBlueprintNotFound)
+	}
+}
+
+func TestCreateBlueprintRejectsInvalidInfo(t *testing.T) {
+	c := testClient(t)
+	info := testInfo()
+	info.Compute = ""
+	if err := c.CreateBlueprint(context.Background(), testBlueprintID, info); !errors.Is(err, agent.ErrInvalidBlueprintInfo) {
+		t.Errorf("CreateBlueprint() = %v, want %v", err, agent.ErrInvalidBlueprintInfo)
+	}
+}
+
+func TestCreateBlueprintExists(t *testing.T) {
+	c := testClient(t)
+	addBlueprint(t, c, false)
+	if err := c.CreateBlueprint(context.Background(), testBlueprintID, testInfo()); !errors.Is(err, agent.ErrBlueprintExists) {
+		t.Errorf("CreateBlueprint() = %v, want %v", err, agent.ErrBlueprintExists)
+	}
+}
+
+func TestCreateBlueprintClosed(t *testing.T) {
+	c := testClient(t)
+	c.closed.Store(true)
+	if err := c.CreateBlueprint(context.Background(), testBlueprintID, testInfo()); !errors.Is(err, agent.ErrClosed) {
+		t.Errorf("CreateBlueprint() = %v, want %v", err, agent.ErrClosed)
+	}
+}
+
+func TestStartBlueprintStarted(t *testing.T) {
+	c := testClient(t)
+	addBlueprint(t, c, true)
+	if err := c.StartBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintStarted) {
+		t.Errorf("StartBlueprint() = %v, want %v", err, agent.ErrBlueprintStarted)
+	}
+}
+
+func TestStartBlueprintNotFound(t *testing.T) {
+	c := testClient(t)
+	if err := c.StartBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotFound) {
+		t.Errorf("StartBlueprint() = %v, want %v", err, agent.ErrBlueprintNotFound)
+	}
+}
+
+func TestStopBlueprintNotStarted(t *testing.T) {
+	c := testClient(t)
+	addBlueprint(t, c, false)
+	if err := c.StopBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotStarted) {
+		t.Errorf("StopBlueprint() = %v, want %v", err, agent.ErrBlueprintNotStarted)
+	}
+}
+
+func TestStopBlueprintNotFound(t *testing.T) {
+	c := testClient(t)
+	if err := c.StopBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotFound) {
+		t.Errorf("StopBlueprint() = %v, want %v", err, agent.ErrBlueprintNotFound)
+	}
+}
+
+func TestReadBlueprint(t *testing.T) {
+	c := testClient(t)
+	addBlueprint(t, c, true)
+	got, err := c.ReadBlueprint(context.Background(), testBlueprintID)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ReadBlueprint() = %v", err)
 	}
-	c.blueprints[b.request.Blueprint] = b
-	req := testRequest()
-	req.Token = "token"
-	req.TokenRegistry = "https://hub.example.com"
-	if err := c.Apply(context.Background(), req); err != nil {
-		t.Errorf("Apply() = %v, want nil", err)
+	if got.ID != testBlueprintID {
+		t.Errorf("ID = %v, want %v", got.ID, testBlueprintID)
 	}
-}
-
-func TestApplyDifferentRequestFails(t *testing.T) {
-	c := testClient(t, context.Background())
-	b, err := c.newBlueprint(testRequest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.blueprints[b.request.Blueprint] = b
-	changed := testRequest()
-	changed.Environments["prod"] = manifest.Environment{ID: "prod", Variables: map[string]string{"KEY": "other"}}
-	if err := c.Apply(context.Background(), changed); !errors.Is(err, agent.ErrBlueprintChanged) {
-		t.Errorf("Apply() = %v, want %v", err, agent.ErrBlueprintChanged)
+	if !got.Started {
+		t.Error("Started = false, want true")
 	}
 }
 
-func TestInspectBlueprintNotFound(t *testing.T) {
-	c := testClient(t, context.Background())
-	_, err := c.InspectBlueprint(context.Background(), manifest.BlueprintID{Name: "acme/shop", Version: "1.0.0"})
-	if !errors.Is(err, agent.ErrNotFound) {
-		t.Errorf("InspectBlueprint() = %v, want %v", err, agent.ErrNotFound)
+func TestReadBlueprintNotFound(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.ReadBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotFound) {
+		t.Errorf("ReadBlueprint() = %v, want %v", err, agent.ErrBlueprintNotFound)
 	}
 }
 
 func TestListBlueprintsOrdered(t *testing.T) {
-	c := testClient(t, context.Background())
-	for _, id := range []manifest.BlueprintID{{Name: "acme/shop", Version: "1.10.0"}, {Name: "acme/blog", Version: "1.0.0"}, {Name: "acme/shop", Version: "1.2.0"}} {
-		c.blueprints[id] = &blueprint{}
-	}
+	c := testClient(t)
+	c.blueprints[manifest.BlueprintID{Name: "acme/shop", Version: "1.10.0"}] = &blueprint{}
+	c.blueprints[manifest.BlueprintID{Name: "acme/blog", Version: "1.0.0"}] = &blueprint{}
+	c.blueprints[manifest.BlueprintID{Name: "acme/shop", Version: "1.2.0"}] = &blueprint{}
 	got, err := c.ListBlueprints(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -202,50 +233,20 @@ func TestListBlueprintsOrdered(t *testing.T) {
 	}
 }
 
-func TestSameRequest(t *testing.T) {
-	a := testRequest()
-	b := testRequest()
-	b.Environments = map[string]manifest.Environment{"prod": a.Environments["prod"]}
-	same, err := sameRequest(a, b)
-	if err != nil || !same {
-		t.Errorf("sameRequest() = %v, %v, want true", same, err)
+func TestRemoveBlueprintStarted(t *testing.T) {
+	c := testClient(t)
+	addBlueprint(t, c, true)
+	if err := c.RemoveBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintStarted) {
+		t.Errorf("RemoveBlueprint() = %v, want %v", err, agent.ErrBlueprintStarted)
 	}
-	b.Slices["s1"].Replicas[0].ID = "api-9a2b"
-	same, err = sameRequest(a, b)
-	if err != nil || same {
-		t.Errorf("sameRequest() of different replicas = %v, %v, want false", same, err)
+	if _, err := c.blueprint(testBlueprintID); err != nil {
+		t.Errorf("blueprint() after a refused removal = %v, want nil", err)
 	}
 }
 
-func TestSleepEndsWithContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if sleep(ctx, time.Hour) {
-		t.Error("sleep() = true, want false after the context ended")
-	}
-}
-
-func TestSleepElapses(t *testing.T) {
-	if !sleep(context.Background(), time.Millisecond) {
-		t.Error("sleep() = false, want true")
-	}
-}
-
-func TestRemoveCgroupRemovesNestedDirectories(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "blueprint")
-	if err := os.MkdirAll(filepath.Join(dir, "s1", "worker"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeCgroup(dir); err != nil {
-		t.Fatalf("removeCgroup() = %v", err)
-	}
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("cgroup directory still exists: %v", err)
-	}
-}
-
-func TestRemoveCgroupMissing(t *testing.T) {
-	if err := removeCgroup(filepath.Join(t.TempDir(), "missing")); err != nil {
-		t.Errorf("removeCgroup() = %v, want nil", err)
+func TestRemoveBlueprintNotFound(t *testing.T) {
+	c := testClient(t)
+	if err := c.RemoveBlueprint(context.Background(), testBlueprintID); !errors.Is(err, agent.ErrBlueprintNotFound) {
+		t.Errorf("RemoveBlueprint() = %v, want %v", err, agent.ErrBlueprintNotFound)
 	}
 }

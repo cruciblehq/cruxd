@@ -3,10 +3,12 @@ module github.com/cruciblehq/cruxd
 go 1.25.1
 
 require (
+	github.com/alecthomas/kong v1.14.0
 	github.com/containerd/containerd/v2 v2.0.2
 	github.com/containerd/errdefs v1.0.0
-	github.com/cruciblehq/spec v0.0.0-20261129190013-689595961a95
-	github.com/cruciblehq/utils-go v0.0.0-20261129185614-03c68e7c11cf
+	github.com/containerd/platforms v1.0.0-rc.1
+	github.com/cruciblehq/spec v0.0.0-20261202215646-bad303e59c2f
+	github.com/cruciblehq/utils-go v0.0.0-20261202215319-d5c9d56f7846
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/opencontainers/runtime-spec v1.2.0
@@ -24,7 +26,6 @@ require (
 	github.com/containerd/errdefs/pkg v0.3.0 // indirect
 	github.com/containerd/fifo v1.1.0 // indirect
 	github.com/containerd/log v0.1.0 // indirect
-	github.com/containerd/platforms v1.0.0-rc.1 // indirect
 	github.com/containerd/plugin v1.0.0 // indirect
 	github.com/containerd/ttrpc v1.2.7 // indirect
 	github.com/containerd/typeurl/v2 v2.2.3 // indirect

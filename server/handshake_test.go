@@ -1,96 +1,55 @@
 package server
 
 import (
-	"bytes"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
-	"github.com/cruciblehq/utils-go/codec"
 )
 
 func TestHandshake(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{Version: "1.2.3", Commit: "abc123"}))
-	defer srv.Close()
+	id, _ := enrolledIdentity(t)
+	s := New(&fakeAgent{}, id, Build{Version: "1.2.3", Commit: "abc123"})
 
-	body, err := codec.Encode(agent.HandshakeRequest{Version: agent.Version}, agent.BodyFormat)
-	if err != nil {
-		t.Fatalf("encode request: %v", err)
+	w := serveMessage(t, s, http.MethodPost, agent.HandshakePath(), agent.MediaTypeHandshakeRequest, agent.HandshakeRequest{Version: agent.Version})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
 	}
-
-	resp, err := http.Post(
-		fmt.Sprintf("%s%s", srv.URL, agent.EndpointHandshake),
-		agent.MediaTypeHandshakeRequest.With(agent.BodyFormat),
-		bytes.NewReader(body),
-	)
-	if err != nil {
-		t.Fatalf("post handshake: %v", err)
+	var resp agent.HandshakeResponse
+	decode(t, w, agent.MediaTypeHandshakeResponse, &resp)
+	if resp.Version != agent.Version {
+		t.Errorf("Version = %q, want %q", resp.Version, agent.Version)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	if resp.Build != "1.2.3" {
+		t.Errorf("Build = %q, want %q", resp.Build, "1.2.3")
 	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	var hr agent.HandshakeResponse
-	if err := codec.Decode(data, &hr, agent.BodyFormat); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-
-	if hr.Version != agent.Version {
-		t.Errorf("Version = %q, want %q", hr.Version, agent.Version)
-	}
-	if hr.Build != "1.2.3" {
-		t.Errorf("Build = %q, want %q", hr.Build, "1.2.3")
-	}
-	if hr.Commit != "abc123" {
-		t.Errorf("Commit = %q, want %q", hr.Commit, "abc123")
+	if resp.Commit != "abc123" {
+		t.Errorf("Commit = %q, want %q", resp.Commit, "abc123")
 	}
 }
 
 func TestHandshakeBadRequest(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp, err := http.Post(fmt.Sprintf("%s%s", srv.URL, agent.EndpointHandshake), agent.MediaTypeHandshakeRequest.With(agent.BodyFormat), bytes.NewReader([]byte("{bad")))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.HandshakePath(), agent.MediaTypeHandshakeRequest.With(agent.BodyFormat), []byte("{bad"))
+	checkError(t, w, agent.ErrorCodeBadRequest)
 }
 
 func TestHandshakeRevocations(t *testing.T) {
-	id := enrolled()
-	srv := httptest.NewServer(New(&fakeAgent{}, id, Build{}))
-	defer srv.Close()
+	id, ca := enrolledIdentity(t)
+	s := New(&fakeAgent{}, id, Build{})
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointHandshake), agent.MediaTypeHandshakeRequest, agent.HandshakeRequest{Version: agent.Version, Revocations: []byte("crl")})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	w := serveMessage(t, s, http.MethodPost, agent.HandshakePath(), agent.MediaTypeHandshakeRequest, agent.HandshakeRequest{Version: agent.Version, Revocations: ca.revocations(t, 2)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
 	}
-	if !bytes.Equal(id.revocations, []byte("crl")) {
-		t.Errorf("revocations = %q, want %q", id.revocations, "crl")
+	if n := id.revocations().Number.Int64(); n != 2 {
+		t.Errorf("revocations().Number = %d, want 2", n)
 	}
 }
 
 func TestHandshakeBadRevocations(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, &fakeIdentity{err: errors.New("bad list")}, Build{}))
-	defer srv.Close()
+	id, _ := enrolledIdentity(t)
+	s := New(&fakeAgent{}, id, Build{})
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointHandshake), agent.MediaTypeHandshakeRequest, agent.HandshakeRequest{Version: agent.Version, Revocations: []byte("crl")})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
+	w := serveMessage(t, s, http.MethodPost, agent.HandshakePath(), agent.MediaTypeHandshakeRequest, agent.HandshakeRequest{Version: agent.Version, Revocations: []byte("crl")})
+	checkError(t, w, agent.ErrorCodeBadRequest)
 }

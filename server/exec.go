@@ -7,20 +7,16 @@ import (
 	"github.com/cruciblehq/utils-go/httpx"
 )
 
-// Runs a command in a container and streams its output.
+// Executes a command in the container and streams its output.
 //
-// Output chunks are ExecOutput messages tagged with their channel. The stream
-// ends with ExecExit (with the command's exit code), or an ExecError when the
-// command could not be run. Messages are framed by [agent.ExecWriter] and
-// flushed as they are produced.
-func (s *Server) exec(w http.ResponseWriter, r *http.Request) {
+// Output chunks are [agent.ExecOutput] messages tagged with their channel. The
+// stream ends with [agent.ExecExit] and the exit code of the command, or with
+// [agent.ExecError] when the command could not be executed. Messages are
+// framed by [agent.ExecWriter] and flushed as they are produced.
+func (s *Server) execContainer(w http.ResponseWriter, r *http.Request) {
 	var req agent.ExecRequest
 	if err := httpx.DecodeRequest(r, agent.MediaTypeExecRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid exec request")
-		return
-	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
+		fail(w, err)
 		return
 	}
 
@@ -28,25 +24,20 @@ func (s *Server) exec(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	stream := agent.NewExecWriter(w)
-	code, err := c.Exec(r.Context(), stream.Channel(agent.ChannelStdout), stream.Channel(agent.ChannelStderr), req.Command, req.Options)
+	code, err := s.agent.ExecContainer(r.Context(), containerID(r), stream.Channel(agent.ChannelStdout), stream.Channel(agent.ChannelStderr), req.Command, req.Options)
 	_ = stream.Send(terminal(code, err))
 }
 
-// Builds the terminal exec message for the outcome of a command.
+// Returns the terminal exec message for the outcome of a command.
 //
-// When the command runs, it returns an exit code. A command that could not
-// run returns an error, classified when its condition is recognizable and
-// an internal error otherwise.
+// A command that was executed gives its exit code. A command that could not
+// be executed gives an error, with the code [classify] gives it.
 func terminal(code int, err error) agent.ExecResponse {
 	if err == nil {
 		return agent.ExecResponse{Type: agent.ExecExit, Code: code}
 	}
-	errCode, ok := classify(err)
-	if !ok {
-		errCode = agent.ErrorCodeInternalError
-	}
 	return agent.ExecResponse{
 		Type:  agent.ExecError,
-		Error: &agent.Error{Code: errCode, Message: err.Error()},
+		Error: &agent.Error{Code: classify(err), Message: err.Error()},
 	}
 }

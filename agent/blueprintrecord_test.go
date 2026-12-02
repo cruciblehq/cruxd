@@ -2,38 +2,66 @@ package agent
 
 import (
 	"os"
+	"reflect"
 	"testing"
 
+	"github.com/cruciblehq/spec/agent"
 	"github.com/cruciblehq/spec/manifest"
 )
 
+func testRecord(started bool) blueprintRecord {
+	return blueprintRecord{
+		ID:      testBlueprintID,
+		Info:    testInfo(),
+		Images:  map[string]agent.ImageID{"api": "sha256:def"},
+		Started: started,
+	}
+}
+
 func TestBlueprintRecordRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	in := testRequest()
+	in := testRecord(true)
 	if err := writeBlueprintRecord(dir, in); err != nil {
 		t.Fatalf("writeBlueprintRecord() = %v", err)
 	}
-
 	records, err := readBlueprintRecords(dir)
 	if err != nil {
 		t.Fatalf("readBlueprintRecords() = %v", err)
 	}
 	if len(records) != 1 {
-		t.Fatalf("readBlueprintRecords() returned %d records, want 1", len(records))
+		t.Fatalf("readBlueprintRecords() = %d records, want 1", len(records))
 	}
-	same, err := sameRequest(records[0], in)
-	if err != nil || !same {
+	if !reflect.DeepEqual(records[0], in) {
 		t.Errorf("record = %+v, want %+v", records[0], in)
 	}
 }
 
-func TestBlueprintRecordOwnerOnly(t *testing.T) {
+func TestWriteBlueprintRecordReplacesStarted(t *testing.T) {
 	dir := t.TempDir()
-	a := testRequest()
-	if err := writeBlueprintRecord(dir, a); err != nil {
+	if err := writeBlueprintRecord(dir, testRecord(true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBlueprintRecord(dir, testRecord(false)); err != nil {
+		t.Fatal(err)
+	}
+	records, err := readBlueprintRecords(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("readBlueprintRecords() = %d records, want 1", len(records))
+	}
+	if records[0].Started {
+		t.Error("Started = true, want false")
+	}
+}
+
+func TestBlueprintRecordMode(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeBlueprintRecord(dir, testRecord(false)); err != nil {
 		t.Fatalf("writeBlueprintRecord() = %v", err)
 	}
-	info, err := os.Stat(blueprintRecordPath(dir, a.Blueprint))
+	info, err := os.Stat(blueprintRecordPath(dir, testBlueprintID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,13 +79,33 @@ func TestBlueprintRecordPath(t *testing.T) {
 
 func TestReadBlueprintRecordsMissingDirectory(t *testing.T) {
 	records, err := readBlueprintRecords("/does/not/exist")
-	if err != nil || len(records) != 0 {
-		t.Errorf("readBlueprintRecords() = %v, %v, want no records", records, err)
+	if err != nil {
+		t.Errorf("readBlueprintRecords() = %v, want nil", err)
+	}
+	if len(records) != 0 {
+		t.Errorf("readBlueprintRecords() = %d records, want 0", len(records))
+	}
+}
+
+func TestRemoveBlueprintRecord(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeBlueprintRecord(dir, testRecord(false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeBlueprintRecord(dir, testBlueprintID); err != nil {
+		t.Fatalf("removeBlueprintRecord() = %v", err)
+	}
+	records, err := readBlueprintRecords(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Errorf("readBlueprintRecords() = %d records, want 0", len(records))
 	}
 }
 
 func TestRemoveBlueprintRecordMissing(t *testing.T) {
-	if err := removeBlueprintRecord(t.TempDir(), manifest.BlueprintID{Name: "acme/shop", Version: "1.0.0"}); err != nil {
+	if err := removeBlueprintRecord(t.TempDir(), testBlueprintID); err != nil {
 		t.Errorf("removeBlueprintRecord() = %v, want nil", err)
 	}
 }

@@ -1,106 +1,67 @@
 package server
 
 import (
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
+	"github.com/cruciblehq/utils-go/httpx"
 )
 
-func execMessages(t *testing.T, resp *http.Response) []agent.ExecResponse {
-	t.Helper()
-	defer resp.Body.Close()
+func TestExecContainer(t *testing.T) {
+	a := &fakeAgent{}
 
-	var msgs []agent.ExecResponse
-	r := agent.NewExecReader(resp.Body)
-	for {
-		m, err := r.Next()
-		if errors.Is(err, io.EOF) {
-			return msgs
-		}
-		if err != nil {
-			t.Fatalf("decode exec msg: %v", err)
-		}
-		msgs = append(msgs, m)
+	w := serveMessage(t, newServer(t, a), http.MethodPost, agent.ContainerExecPath("c1"), agent.MediaTypeExecRequest, agent.ExecRequest{Command: "make"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	if ct := w.Header().Get(httpx.HeaderContentType); ct != agent.MediaTypeExecResponse.String() {
+		t.Errorf("Content-Type = %q, want %q", ct, agent.MediaTypeExecResponse)
+	}
+	if a.command != "make" {
+		t.Errorf("command = %q, want %q", a.command, "make")
+	}
+
+	stream := agent.NewExecReader(w.Body)
+	msg, err := stream.Next()
+	if err != nil {
+		t.Fatalf("first message: %v", err)
+	}
+	if msg.Type != agent.ExecOutput || msg.Channel != agent.ChannelStdout || string(msg.Data) != "out" {
+		t.Errorf("first message = %+v, want output %q on %q", msg, "out", agent.ChannelStdout)
+	}
+	msg, err = stream.Next()
+	if err != nil {
+		t.Fatalf("second message: %v", err)
+	}
+	if msg.Type != agent.ExecOutput || msg.Channel != agent.ChannelStderr || string(msg.Data) != "err" {
+		t.Errorf("second message = %+v, want output %q on %q", msg, "err", agent.ChannelStderr)
+	}
+	msg, err = stream.Next()
+	if err != nil {
+		t.Fatalf("third message: %v", err)
+	}
+	if msg.Type != agent.ExecExit || msg.Code != 3 {
+		t.Errorf("third message = %+v, want exit with code 3", msg)
 	}
 }
 
-func TestExecNotFound(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
+func TestExecContainerNotStarted(t *testing.T) {
+	w := serveMessage(t, newServer(t, &fakeAgent{err: agent.ErrContainerNotStarted}), http.MethodPost, agent.ContainerExecPath("c1"), agent.MediaTypeExecRequest, agent.ExecRequest{Command: "make"})
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExec), agent.MediaTypeExecRequest,
-		agent.ExecRequest{ID: "nope", Command: "x"})
-	var e agent.Error
-	decodeBody(t, resp, &e)
-	if e.Code != agent.ErrorCodeNotFound {
-		t.Errorf("code = %q, want %q", e.Code, agent.ErrorCodeNotFound)
+	msg, err := agent.NewExecReader(w.Body).Next()
+	if err != nil {
+		t.Fatalf("next: %v", err)
+	}
+	if msg.Type != agent.ExecError {
+		t.Fatalf("Type = %q, want %q", msg.Type, agent.ExecError)
+	}
+	if msg.Error.Code != agent.ErrorCodeContainerNotStarted {
+		t.Errorf("code = %q, want %q", msg.Error.Code, agent.ErrorCodeContainerNotStarted)
 	}
 }
 
-func TestExecError(t *testing.T) {
-	rt := &fakeAgent{ctr: &fakeContainer{err: agent.ErrNotStarted}}
-	srv := httptest.NewServer(New(rt, enrolled(), Build{}))
-	defer srv.Close()
-
-	id := loadContainer(t, srv.URL)
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExec), agent.MediaTypeExecRequest,
-		agent.ExecRequest{ID: id, Command: "x"})
-
-	msgs := execMessages(t, resp)
-	if len(msgs) == 0 {
-		t.Fatal("no exec messages")
-	}
-	last := msgs[len(msgs)-1]
-	if last.Type != agent.ExecError {
-		t.Fatalf("terminal type = %q, want %q", last.Type, agent.ExecError)
-	}
-	if last.Error == nil || last.Error.Code != agent.ErrorCodePreconditionFailed {
-		t.Errorf("terminal error = %+v", last.Error)
-	}
-}
-
-func TestExecExitCode(t *testing.T) {
-	rt := &fakeAgent{ctr: &fakeContainer{exitCode: 2}}
-	srv := httptest.NewServer(New(rt, enrolled(), Build{}))
-	defer srv.Close()
-
-	id := loadContainer(t, srv.URL)
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExec), agent.MediaTypeExecRequest,
-		agent.ExecRequest{ID: id, Command: "x"})
-
-	msgs := execMessages(t, resp)
-	if len(msgs) == 0 {
-		t.Fatal("no exec messages")
-	}
-	last := msgs[len(msgs)-1]
-	if last.Type != agent.ExecExit || last.Code != 2 {
-		t.Errorf("terminal = %+v, want ExecExit with code 2", last)
-	}
-}
-
-func TestExecInternalError(t *testing.T) {
-	rt := &fakeAgent{ctr: &fakeContainer{err: errors.New("runtime failure")}}
-	srv := httptest.NewServer(New(rt, enrolled(), Build{}))
-	defer srv.Close()
-
-	id := loadContainer(t, srv.URL)
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExec), agent.MediaTypeExecRequest,
-		agent.ExecRequest{ID: id, Command: "x"})
-
-	msgs := execMessages(t, resp)
-	if len(msgs) == 0 {
-		t.Fatal("no exec messages")
-	}
-	last := msgs[len(msgs)-1]
-	if last.Type != agent.ExecError {
-		t.Fatalf("terminal type = %q, want %q", last.Type, agent.ExecError)
-	}
-	if last.Error == nil || last.Error.Code != agent.ErrorCodeInternalError {
-		t.Errorf("terminal error = %+v", last.Error)
-	}
+func TestExecContainerBadRequest(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.ContainerExecPath("c1"), agent.MediaTypeExecRequest.With(agent.BodyFormat), []byte("{bad"))
+	checkError(t, w, agent.ErrorCodeBadRequest)
 }

@@ -20,26 +20,34 @@ const (
 	blueprintFormat    = codec.JSON // Encoding of a blueprint record.
 )
 
-// Writes req into dir as the record of its blueprint.
+// What the agent keeps of a blueprint across restarts.
+type blueprintRecord struct {
+	ID      manifest.BlueprintID     `codec:"id"`      // Identity of the blueprint.
+	Info    agent.BlueprintInfo      `codec:"info"`    // Description the blueprint was created from, without its token.
+	Images  map[string]agent.ImageID `codec:"images"`  // Image of each service in the blueprint's store, by service ID.
+	Started bool                     `codec:"started"` // Whether the blueprint is started.
+}
+
+// Writes rec into dir as the record of its blueprint.
 //
 // Only the current user can read the record, since environments can hold
 // secrets.
-func writeBlueprintRecord(dir string, req agent.ApplyRequest) error {
-	data, err := codec.Encode(req, blueprintFormat)
+func writeBlueprintRecord(dir string, rec blueprintRecord) error {
+	data, err := codec.Encode(rec, blueprintFormat)
 	if err != nil {
 		return crex.Wrap(ErrBlueprint, err)
 	}
-	if err := file.WriteFile(blueprintRecordPath(dir, req.Blueprint), data, file.OwnerFileMode); err != nil {
+	if err := file.WriteFile(blueprintRecordPath(dir, rec.ID), data, file.OwnerFileMode); err != nil {
 		return crex.Wrap(ErrBlueprint, err)
 	}
 	return nil
 }
 
-// Reads the request of every blueprint recorded in dir.
+// Reads every blueprint record in dir.
 //
 // A missing directory holds no records. A record that cannot be decoded is an
 // error.
-func readBlueprintRecords(dir string) ([]agent.ApplyRequest, error) {
+func readBlueprintRecords(dir string) ([]blueprintRecord, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -47,7 +55,7 @@ func readBlueprintRecords(dir string) ([]agent.ApplyRequest, error) {
 	if err != nil {
 		return nil, crex.Wrap(ErrBlueprint, err)
 	}
-	var records []agent.ApplyRequest
+	var records []blueprintRecord
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), blueprintRecordExt) {
 			continue
@@ -56,11 +64,11 @@ func readBlueprintRecords(dir string) ([]agent.ApplyRequest, error) {
 		if err != nil {
 			return nil, crex.Wrap(ErrBlueprint, err)
 		}
-		var req agent.ApplyRequest
-		if err := codec.Decode(data, &req, blueprintFormat); err != nil {
+		var rec blueprintRecord
+		if err := codec.Decode(data, &rec, blueprintFormat); err != nil {
 			return nil, crex.Wrapf(ErrBlueprint, err, "blueprint record %q cannot be decoded", e.Name())
 		}
-		records = append(records, req)
+		records = append(records, rec)
 	}
 	return records, nil
 }

@@ -1,4 +1,4 @@
-package identity
+package server
 
 import (
 	"crypto/ed25519"
@@ -63,6 +63,21 @@ func (ca testCA) signInstance(t *testing.T, csr *x509.CertificateRequest, id tru
 	return sign(t, tmpl, ca.root, csr.PublicKey.(ed25519.PublicKey), ca.rootKey).Raw
 }
 
+// Signs the certificate request of id directly, without the enrollment
+// exchange.
+func (ca testCA) signRequest(t *testing.T, id *Identity, instance trust.InstanceID) []byte {
+	t.Helper()
+	der, err := id.request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ca.signInstance(t, csr, instance)
+}
+
 func writeEnrollment(t *testing.T, ca testCA, token []byte) (string, string, trust.InstanceID) {
 	t.Helper()
 	dir := t.TempDir()
@@ -81,6 +96,26 @@ func writeEnrollment(t *testing.T, ca testCA, token []byte) (string, string, tru
 		t.Fatal(err)
 	}
 	return filepath.Join(dir, "state"), enrollment, id
+}
+
+func unenrolledIdentity(t *testing.T) (*Identity, testCA, trust.InstanceID) {
+	t.Helper()
+	ca := newTestCA(t)
+	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
+	id, err := LoadIdentity(state, enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, ca, instance
+}
+
+func enrolledIdentity(t *testing.T) (*Identity, testCA) {
+	t.Helper()
+	id, ca, instance := unenrolledIdentity(t)
+	if err := id.install(ca.signRequest(t, id, instance)); err != nil {
+		t.Fatal(err)
+	}
+	return id, ca
 }
 
 func enrollSession(t *testing.T, ca testCA, id *Identity) (tls.ConnectionState, tls.ConnectionState) {
@@ -102,7 +137,7 @@ func enrollSession(t *testing.T, ca testCA, id *Identity) (tls.ConnectionState, 
 			return
 		}
 		defer conn.Close()
-		s := tls.Server(conn, trust.ServerConfig(id.Certificate, id.Root(), id.Revocations))
+		s := tls.Server(conn, id.tlsConfig())
 		serverErr = s.Handshake()
 		server = s.ConnectionState()
 	}()
@@ -123,16 +158,16 @@ func enrollSession(t *testing.T, ca testCA, id *Identity) (tls.ConnectionState, 
 	return c.ConnectionState(), server
 }
 
-func enroll(t *testing.T, ca testCA, id *Identity, instance trust.InstanceID, token []byte) []byte {
+func enrollIdentity(t *testing.T, ca testCA, id *Identity, instance trust.InstanceID, token []byte) []byte {
 	t.Helper()
 	client, server := enrollSession(t, ca, id)
-	proof, err := id.Proof(server)
+	proof, err := id.proof(server)
 	if err != nil {
-		t.Fatalf("Proof() = %v", err)
+		t.Fatalf("proof() = %v", err)
 	}
-	request, err := id.Request()
+	request, err := id.request()
 	if err != nil {
-		t.Fatalf("Request() = %v", err)
+		t.Fatalf("request() = %v", err)
 	}
 	csr, err := trust.VerifyEnrollment(client, request, proof, token)
 	if err != nil {
@@ -141,48 +176,48 @@ func enroll(t *testing.T, ca testCA, id *Identity, instance trust.InstanceID, to
 	return ca.signInstance(t, csr, instance)
 }
 
-func TestLoadNoEnrollment(t *testing.T) {
+func TestLoadIdentityNoEnrollment(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := Load(filepath.Join(dir, "state"), filepath.Join(dir, "missing.json")); !errors.Is(err, ErrNoEnrollment) {
-		t.Errorf("Load() = %v, want %v", err, ErrNoEnrollment)
+	if _, err := LoadIdentity(filepath.Join(dir, "state"), filepath.Join(dir, "missing.json")); !errors.Is(err, ErrNoEnrollment) {
+		t.Errorf("LoadIdentity() = %v, want %v", err, ErrNoEnrollment)
 	}
 }
 
-func TestLoadNoEnrollmentPath(t *testing.T) {
-	if _, err := Load(filepath.Join(t.TempDir(), "state"), ""); !errors.Is(err, ErrNoEnrollment) {
-		t.Errorf("Load() = %v, want %v", err, ErrNoEnrollment)
+func TestLoadIdentityNoEnrollmentPath(t *testing.T) {
+	if _, err := LoadIdentity(filepath.Join(t.TempDir(), "state"), ""); !errors.Is(err, ErrNoEnrollment) {
+		t.Errorf("LoadIdentity() = %v, want %v", err, ErrNoEnrollment)
 	}
 }
 
-func TestLoadInvalidEnrollment(t *testing.T) {
+func TestLoadIdentityInvalidEnrollment(t *testing.T) {
 	dir := t.TempDir()
 	enrollment := filepath.Join(dir, "enrollment.json")
 	if err := os.WriteFile(enrollment, []byte("{bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(filepath.Join(dir, "state"), enrollment); !errors.Is(err, trust.ErrInvalidEnrollment) {
-		t.Errorf("Load() = %v, want %v", err, trust.ErrInvalidEnrollment)
+	if _, err := LoadIdentity(filepath.Join(dir, "state"), enrollment); !errors.Is(err, trust.ErrInvalidEnrollment) {
+		t.Errorf("LoadIdentity() = %v, want %v", err, trust.ErrInvalidEnrollment)
 	}
 }
 
-func TestLoadPreparesEnrollment(t *testing.T) {
+func TestLoadIdentityPreparesEnrollment(t *testing.T) {
 	ca := newTestCA(t)
 	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
 
-	id, err := Load(state, enrollment)
+	id, err := LoadIdentity(state, enrollment)
 	if err != nil {
-		t.Fatalf("Load() = %v, want nil", err)
+		t.Fatalf("LoadIdentity() = %v, want nil", err)
 	}
 	if id.Enrolled() {
 		t.Error("Enrolled() = true, want false")
 	}
-	if !id.Root().Equal(ca.root) {
-		t.Error("Root() does not match the enrollment root")
+	if !id.root.Equal(ca.root) {
+		t.Error("root does not match the enrollment root")
 	}
-	if id.Revocations().Number.Int64() != 1 {
-		t.Errorf("Revocations().Number = %s, want 1", id.Revocations().Number)
+	if id.revocations().Number.Int64() != 1 {
+		t.Errorf("revocations().Number = %s, want 1", id.revocations().Number)
 	}
-	leaf, err := x509.ParseCertificate(id.Certificate().Certificate[0])
+	leaf, err := x509.ParseCertificate(id.certificate().Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,14 +233,14 @@ func TestEnrollment(t *testing.T) {
 	ca := newTestCA(t)
 	token := trust.NewToken()
 	state, enrollment, instance := writeEnrollment(t, ca, token)
-	id, err := Load(state, enrollment)
+	id, err := LoadIdentity(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cert := enroll(t, ca, id, instance, token)
-	if err := id.Install(cert); err != nil {
-		t.Fatalf("Install() = %v, want nil", err)
+	cert := enrollIdentity(t, ca, id, instance, token)
+	if err := id.install(cert); err != nil {
+		t.Fatalf("install() = %v, want nil", err)
 	}
 
 	if !id.Enrolled() {
@@ -221,47 +256,36 @@ func TestEnrollment(t *testing.T) {
 	if info.Mode().Perm() != file.OwnerFileMode {
 		t.Errorf("key mode = %v, want %v", info.Mode().Perm(), file.OwnerFileMode)
 	}
-	if _, err := id.Proof(tls.ConnectionState{}); !errors.Is(err, ErrAlreadyEnrolled) {
-		t.Errorf("Proof() = %v, want %v", err, ErrAlreadyEnrolled)
+	if _, err := id.proof(tls.ConnectionState{}); !errors.Is(err, ErrAlreadyEnrolled) {
+		t.Errorf("proof() = %v, want %v", err, ErrAlreadyEnrolled)
 	}
 
-	reloaded, err := Load(state, enrollment)
+	reloaded, err := LoadIdentity(state, enrollment)
 	if err != nil {
-		t.Fatalf("Load() after enrollment = %v, want nil", err)
+		t.Fatalf("LoadIdentity() after enrollment = %v, want nil", err)
 	}
 	if !reloaded.Enrolled() {
 		t.Error("reloaded Enrolled() = false, want true")
 	}
-	if string(reloaded.Certificate().Certificate[0]) != string(cert) {
+	if string(reloaded.certificate().Certificate[0]) != string(cert) {
 		t.Error("reloaded certificate does not match the installed certificate")
 	}
 }
 
 func TestInstallTwice(t *testing.T) {
-	ca := newTestCA(t)
-	token := trust.NewToken()
-	state, enrollment, instance := writeEnrollment(t, ca, token)
-	id, err := Load(state, enrollment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := enroll(t, ca, id, instance, token)
-	if err := id.Install(cert); err != nil {
+	id, ca, instance := unenrolledIdentity(t)
+	cert := ca.signRequest(t, id, instance)
+	if err := id.install(cert); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := id.Install(cert); !errors.Is(err, ErrAlreadyEnrolled) {
-		t.Errorf("Install() = %v, want %v", err, ErrAlreadyEnrolled)
+	if err := id.install(cert); !errors.Is(err, ErrAlreadyEnrolled) {
+		t.Errorf("install() = %v, want %v", err, ErrAlreadyEnrolled)
 	}
 }
 
 func TestInstallOtherKey(t *testing.T) {
-	ca := newTestCA(t)
-	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
-	id, err := Load(state, enrollment)
-	if err != nil {
-		t.Fatal(err)
-	}
+	id, ca, instance := unenrolledIdentity(t)
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, other)
 	if err != nil {
@@ -272,76 +296,56 @@ func TestInstallOtherKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := id.Install(ca.signInstance(t, csr, instance)); !errors.Is(err, ErrInvalidCert) {
-		t.Errorf("Install() = %v, want %v", err, ErrInvalidCert)
+	if err := id.install(ca.signInstance(t, csr, instance)); !errors.Is(err, ErrInvalidCertificate) {
+		t.Errorf("install() = %v, want %v", err, ErrInvalidCertificate)
 	}
 }
 
 func TestInstallOtherRoot(t *testing.T) {
-	ca := newTestCA(t)
-	token := trust.NewToken()
-	state, enrollment, instance := writeEnrollment(t, ca, token)
-	id, err := Load(state, enrollment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := id.Request()
-	if err != nil {
-		t.Fatal(err)
-	}
-	csr, err := x509.ParseCertificateRequest(der)
-	if err != nil {
-		t.Fatal(err)
-	}
+	id, _, instance := unenrolledIdentity(t)
 
-	if err := id.Install(newTestCA(t).signInstance(t, csr, instance)); !errors.Is(err, ErrInvalidCert) {
-		t.Errorf("Install() = %v, want %v", err, ErrInvalidCert)
+	if err := id.install(newTestCA(t).signRequest(t, id, instance)); !errors.Is(err, ErrInvalidCertificate) {
+		t.Errorf("install() = %v, want %v", err, ErrInvalidCertificate)
 	}
 }
 
 func TestUpdateRevocations(t *testing.T) {
 	ca := newTestCA(t)
-	token := trust.NewToken()
-	state, enrollment, instance := writeEnrollment(t, ca, token)
-	id, err := Load(state, enrollment)
+	state, enrollment, instance := writeEnrollment(t, ca, trust.NewToken())
+	id, err := LoadIdentity(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := id.Install(enroll(t, ca, id, instance, token)); err != nil {
+	if err := id.install(ca.signRequest(t, id, instance)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := id.UpdateRevocations(ca.revocations(t, 3)); err != nil {
-		t.Fatalf("UpdateRevocations(3) = %v, want nil", err)
+	if err := id.updateRevocations(ca.revocations(t, 3)); err != nil {
+		t.Fatalf("updateRevocations(3) = %v, want nil", err)
 	}
-	if id.Revocations().Number.Int64() != 3 {
-		t.Errorf("Number = %s, want 3", id.Revocations().Number)
+	if id.revocations().Number.Int64() != 3 {
+		t.Errorf("Number = %s, want 3", id.revocations().Number)
 	}
-	if err := id.UpdateRevocations(ca.revocations(t, 2)); err != nil {
-		t.Fatalf("UpdateRevocations(2) = %v, want nil", err)
+	if err := id.updateRevocations(ca.revocations(t, 2)); err != nil {
+		t.Fatalf("updateRevocations(2) = %v, want nil", err)
 	}
-	if id.Revocations().Number.Int64() != 3 {
-		t.Errorf("Number after older list = %s, want 3", id.Revocations().Number)
+	if id.revocations().Number.Int64() != 3 {
+		t.Errorf("Number after older list = %s, want 3", id.revocations().Number)
 	}
 
-	reloaded, err := Load(state, enrollment)
+	reloaded, err := LoadIdentity(state, enrollment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Revocations().Number.Int64() != 3 {
-		t.Errorf("reloaded Number = %s, want 3", reloaded.Revocations().Number)
+	if reloaded.revocations().Number.Int64() != 3 {
+		t.Errorf("reloaded Number = %s, want 3", reloaded.revocations().Number)
 	}
 }
 
 func TestUpdateRevocationsOtherRoot(t *testing.T) {
-	ca := newTestCA(t)
-	state, enrollment, _ := writeEnrollment(t, ca, trust.NewToken())
-	id, err := Load(state, enrollment)
-	if err != nil {
-		t.Fatal(err)
-	}
+	id, _, _ := unenrolledIdentity(t)
 
-	if err := id.UpdateRevocations(newTestCA(t).revocations(t, 5)); !errors.Is(err, trust.ErrInvalidRevocations) {
-		t.Errorf("UpdateRevocations() = %v, want %v", err, trust.ErrInvalidRevocations)
+	if err := id.updateRevocations(newTestCA(t).revocations(t, 5)); !errors.Is(err, trust.ErrInvalidRevocations) {
+		t.Errorf("updateRevocations() = %v, want %v", err, trust.ErrInvalidRevocations)
 	}
 }

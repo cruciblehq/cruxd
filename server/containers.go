@@ -1,185 +1,114 @@
 package server
 
 import (
-	"context"
-	"crypto/rand"
-	"io"
 	"net/http"
 
 	"github.com/cruciblehq/spec/agent"
-	"github.com/cruciblehq/utils-go/crex"
 	"github.com/cruciblehq/utils-go/httpx"
 )
 
-// Looks up a live container by handle.
+// Creates a container from the image the request names.
 //
-// When no container can be returned, writes the failure response and returns
-// an error. An empty id is a bad request. An unknown id is a not-found
-// condition.
-func (s *Server) lookup(w http.ResponseWriter, id agent.ContainerID) (agent.Container, error) {
-	if id == "" {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, errMissingContainerID.Error())
-		return nil, errMissingContainerID
+// Answers 201 with the container and its path in the Location header.
+func (s *Server) createContainer(w http.ResponseWriter, r *http.Request) {
+	var info agent.ContainerInfo
+	if err := httpx.DecodeRequest(r, agent.MediaTypeContainerInfo, agent.BodyFormat, &info); err != nil {
+		fail(w, err)
+		return
 	}
-	c, ok := s.containers.get(id)
-	if !ok {
-		err := crex.Newf(errContainerNotFound, "id %q", id)
-		_ = s.failOp(w, agent.ErrorCodeNotFound, err.Error())
-		return nil, err
+	id, err := s.agent.CreateContainer(r.Context(), info.Image, info.Options)
+	if err != nil {
+		fail(w, err)
+		return
 	}
-	return c, nil
+	w.Header().Set(httpx.HeaderLocation, agent.ContainerPath(id))
+	_ = httpx.Write(w, agent.MediaTypeContainer, agent.BodyFormat, http.StatusCreated, agent.Container{ID: id})
 }
 
-// Creates a container from an image and registers it under a new handle.
-func (s *Server) load(w http.ResponseWriter, r *http.Request) {
-	var req agent.LoadRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeLoadRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid load request")
+// Starts the main process of the container.
+func (s *Server) startContainer(w http.ResponseWriter, r *http.Request) {
+	if err := s.agent.StartContainer(r.Context(), containerID(r)); err != nil {
+		fail(w, err)
 		return
 	}
-	c, err := s.agent.Load(r.Context(), req.Image, req.Options)
-	if err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	id := agent.ContainerID(rand.Text())
-	s.containers.add(id, c)
-	if err := httpx.Write(w, agent.MediaTypeLoadResponse, agent.BodyFormat, http.StatusOK, agent.LoadResponse{ID: id}); err != nil {
-		// The client never learned the handle, so nothing can reach the container.
-		s.containers.remove(id)
-		_ = c.Destroy(context.WithoutCancel(r.Context()))
-	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-// Starts the container's main process.
-func (s *Server) start(w http.ResponseWriter, r *http.Request) {
-	var req agent.StartRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeStartRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid start request")
+// Stops the main process of the container.
+func (s *Server) stopContainer(w http.ResponseWriter, r *http.Request) {
+	if err := s.agent.StopContainer(r.Context(), containerID(r)); err != nil {
+		fail(w, err)
 		return
 	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
-		return
-	}
-	if err := c.Start(r.Context()); err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeStartResponse, agent.BodyFormat, http.StatusOK, agent.StartResponse{})
+	w.WriteHeader(http.StatusNoContent)
 }
 
-// Stops the container's main process.
-func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
-	var req agent.StopRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeStopRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid stop request")
+// Applies the tar of files in the request body to the writable snapshot of
+// the container.
+func (s *Server) importContainerFiles(w http.ResponseWriter, r *http.Request) {
+	if err := httpx.CheckContentType(r.Header.Get(httpx.HeaderContentType), agent.MediaTypeFileTree.String()); err != nil {
+		fail(w, err)
 		return
 	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
+	if err := s.agent.ImportContainerFiles(r.Context(), containerID(r), r.Body); err != nil {
+		fail(w, err)
 		return
 	}
-	if err := c.Stop(r.Context()); err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeStopResponse, agent.BodyFormat, http.StatusOK, agent.StopResponse{})
+	w.WriteHeader(http.StatusNoContent)
 }
 
-// Applies the tar archive in the data part of the request to the container's
-// writable snapshot.
-func (s *Server) copyLayer(w http.ResponseWriter, r *http.Request) {
-	var req agent.CopyRequest
-	layer, err := httpx.ReadMultipart(r.Header.Get(httpx.HeaderContentType), r.Body, agent.MediaTypeCopyRequest, agent.BodyFormat, &req, agent.MediaTypeLayer)
+// Answers with the config of the image the container will commit.
+func (s *Server) readContainerImageConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.agent.ReadContainerImageConfig(r.Context(), containerID(r))
 	if err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid copy request")
+		fail(w, err)
 		return
 	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
-		return
-	}
-	if err := c.Copy(r.Context(), layer); err != nil {
-		// Drain the unread body so the error response is not lost to a connection reset.
-		_, _ = io.Copy(io.Discard, r.Body)
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeCopyResponse, agent.BodyFormat, http.StatusOK, agent.CopyResponse{})
+	_ = httpx.Write(w, agent.MediaTypeImageConfig, agent.BodyFormat, http.StatusOK, cfg)
 }
 
-// Commits the container's current state as a new image.
-func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
+// Sets the config of the image the container will commit.
+func (s *Server) updateContainerImageConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg agent.ImageConfig
+	if err := httpx.DecodeRequest(r, agent.MediaTypeImageConfig, agent.BodyFormat, &cfg); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.agent.UpdateContainerImageConfig(r.Context(), containerID(r), cfg); err != nil {
+		fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Creates an image from the current state of the container.
+//
+// Answers 201 with the image and its path in the Location header.
+func (s *Server) commitContainer(w http.ResponseWriter, r *http.Request) {
 	var req agent.CommitRequest
 	if err := httpx.DecodeRequest(r, agent.MediaTypeCommitRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid commit request")
+		fail(w, err)
 		return
 	}
-	c, err := s.lookup(w, req.ID)
+	id, err := s.agent.CommitContainer(r.Context(), containerID(r), req.CreatedBy)
 	if err != nil {
+		fail(w, err)
 		return
 	}
-	ref, err := c.Commit(r.Context(), req.By)
-	if err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeCommitResponse, agent.BodyFormat, http.StatusOK, agent.CommitResponse{Image: ref})
+	w.Header().Set(httpx.HeaderLocation, agent.ImagePath(id))
+	_ = httpx.Write(w, agent.MediaTypeImage, agent.BodyFormat, http.StatusCreated, agent.Image{ID: id})
 }
 
-// Stores the pending configuration applied at the next commit.
-func (s *Server) configure(w http.ResponseWriter, r *http.Request) {
-	var req agent.ConfigureRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeConfigureRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid configure request")
+// Removes the container and its writable snapshot.
+func (s *Server) removeContainer(w http.ResponseWriter, r *http.Request) {
+	if err := s.agent.RemoveContainer(r.Context(), containerID(r)); err != nil {
+		fail(w, err)
 		return
 	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
-		return
-	}
-	if err := c.Configure(r.Context(), req.Config); err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeConfigureResponse, agent.BodyFormat, http.StatusOK, agent.ConfigureResponse{})
+	w.WriteHeader(http.StatusNoContent)
 }
 
-// Returns the container's current OCI config.
-func (s *Server) inspectContainer(w http.ResponseWriter, r *http.Request) {
-	var req agent.InspectContainerRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeInspectContainerRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid inspect request")
-		return
-	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
-		return
-	}
-	cfg, err := c.Inspect(r.Context())
-	if err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	_ = httpx.Write(w, agent.MediaTypeInspectContainerResponse, agent.BodyFormat, http.StatusOK, agent.InspectContainerResponse{Config: cfg})
-}
-
-// Releases the container and removes it from the registry.
-func (s *Server) destroy(w http.ResponseWriter, r *http.Request) {
-	var req agent.DestroyRequest
-	if err := httpx.DecodeRequest(r, agent.MediaTypeDestroyRequest, agent.BodyFormat, &req); err != nil {
-		_ = s.failOp(w, agent.ErrorCodeBadRequest, "invalid destroy request")
-		return
-	}
-	c, err := s.lookup(w, req.ID)
-	if err != nil {
-		return
-	}
-	if err := c.Destroy(r.Context()); err != nil {
-		_ = s.failErr(w, err)
-		return
-	}
-	s.containers.remove(req.ID)
-	_ = httpx.Write(w, agent.MediaTypeDestroyResponse, agent.BodyFormat, http.StatusOK, agent.DestroyResponse{})
+// Returns the identity of the container the request path names.
+func containerID(r *http.Request) agent.ContainerID {
+	return agent.ContainerID(r.PathValue(agent.ParamContainer))
 }

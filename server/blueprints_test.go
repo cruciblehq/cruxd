@@ -1,143 +1,150 @@
 package server
 
 import (
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
 	"github.com/cruciblehq/spec/manifest"
+	"github.com/cruciblehq/utils-go/httpx"
 )
 
-func TestImportPackage(t *testing.T) {
-	fa := &fakeAgent{}
-	srv := httptest.NewServer(New(fa, enrolled(), Build{}))
-	defer srv.Close()
-
-	blueprint := manifest.BlueprintID{Name: "acme/shop", Version: "2.0.0"}
-	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointImportPackage), agent.MediaTypeImportPackageRequest, agent.ImportPackageRequest{Blueprint: blueprint}, agent.MediaTypePackageArchive, "package")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if fa.importedTo != blueprint || fa.packaged != "package" {
-		t.Errorf("imported %q to %v, want %q to %v", fa.packaged, fa.importedTo, "package", blueprint)
-	}
-}
-
-func TestImportPackageWrongDataType(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointImportPackage), agent.MediaTypeImportPackageRequest, agent.ImportPackageRequest{}, agent.MediaTypeImageArchive, "x")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
-}
-
-func TestApply(t *testing.T) {
-	fa := &fakeAgent{}
-	srv := httptest.NewServer(New(fa, enrolled(), Build{}))
-	defer srv.Close()
-
-	req := agent.ApplyRequest{Blueprint: manifest.BlueprintID{Name: "acme/shop", Version: "3.0.0"}, Compute: "c1", Token: "token", TokenRegistry: "https://hub.example.com"}
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointApply), agent.MediaTypeApplyRequest, req)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if fa.applied.Blueprint != req.Blueprint || fa.applied.Compute != "c1" || fa.applied.Token != "token" || fa.applied.TokenRegistry != req.TokenRegistry {
-		t.Errorf("applied = %+v, want blueprint acme.shop.3.0.0 on c1 with token", fa.applied)
-	}
-}
-
-func TestApplyInvalid(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{err: agent.ErrInvalidApply}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointApply), agent.MediaTypeApplyRequest, agent.ApplyRequest{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
-}
-
-func TestApplyChanged(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{err: agent.ErrBlueprintChanged}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointApply), agent.MediaTypeApplyRequest, agent.ApplyRequest{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("status = %d, want 409", resp.StatusCode)
-	}
-}
-
-func TestApplyWrongMediaType(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointApply), agent.MediaTypeLoadRequest, agent.ApplyRequest{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
-}
-
-func TestInspectBlueprint(t *testing.T) {
-	fa := &fakeAgent{}
-	srv := httptest.NewServer(New(fa, enrolled(), Build{}))
-	defer srv.Close()
-
-	blueprint := manifest.BlueprintID{Name: "acme/shop", Version: "3.0.0"}
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointInspectBlueprint), agent.MediaTypeInspectBlueprintRequest, agent.InspectBlueprintRequest{Blueprint: blueprint})
-	var ir agent.InspectBlueprintResponse
-	decodeBody(t, resp, &ir)
-	if fa.blueprint != blueprint {
-		t.Errorf("inspected %v, want %v", fa.blueprint, blueprint)
-	}
-	if ir.Status.Blueprint != blueprint || len(ir.Status.Replicas) != 1 || !ir.Status.Replicas[0].Workers[0].Running {
-		t.Errorf("status = %+v, want one running replica of %v", ir.Status, blueprint)
-	}
-}
-
-func TestInspectBlueprintNotFound(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{err: agent.ErrNotFound}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointInspectBlueprint), agent.MediaTypeInspectBlueprintRequest, agent.InspectBlueprintRequest{})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", resp.StatusCode)
-	}
-}
+var shop = manifest.BlueprintID{Name: "acme/shop", Version: "1.0.0"}
 
 func TestListBlueprints(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointListBlueprints), agent.MediaTypeListBlueprintsRequest, agent.ListBlueprintsRequest{})
-	var lr agent.ListBlueprintsResponse
-	decodeBody(t, resp, &lr)
-	if len(lr.Blueprints) != 2 || lr.Blueprints[1].Version != "2.0.0" {
-		t.Errorf("blueprints = %v, want acme.shop.1.0.0 and acme.shop.2.0.0", lr.Blueprints)
+	w := serve(newServer(t, &fakeAgent{}), http.MethodGet, agent.BlueprintListPath(), "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	var list agent.BlueprintList
+	decode(t, w, agent.MediaTypeBlueprintList, &list)
+	if len(list.Blueprints) != 2 {
+		t.Fatalf("len(Blueprints) = %d, want 2", len(list.Blueprints))
+	}
+	if list.Blueprints[1] != (manifest.BlueprintID{Name: "acme/shop", Version: "2.0.0"}) {
+		t.Errorf("Blueprints[1] = %v, want acme/shop 2.0.0", list.Blueprints[1])
 	}
 }
 
-func TestDestroyBlueprint(t *testing.T) {
-	fa := &fakeAgent{}
-	srv := httptest.NewServer(New(fa, enrolled(), Build{}))
-	defer srv.Close()
+func TestCreateBlueprint(t *testing.T) {
+	a := &fakeAgent{}
 
-	blueprint := manifest.BlueprintID{Name: "acme/shop", Version: "3.0.0"}
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointDestroyBlueprint), agent.MediaTypeDestroyBlueprintRequest, agent.DestroyBlueprintRequest{Blueprint: blueprint})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	w := serveMessage(t, newServer(t, a), http.MethodPut, agent.BlueprintPath(shop), agent.MediaTypeBlueprintInfo, agent.BlueprintInfo{Compute: "main"})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusCreated)
 	}
-	if fa.blueprint != blueprint {
-		t.Errorf("destroyed %v, want %v", fa.blueprint, blueprint)
+	if loc := w.Header().Get(httpx.HeaderLocation); loc != agent.BlueprintPath(shop) {
+		t.Errorf("Location = %q, want %q", loc, agent.BlueprintPath(shop))
 	}
+	if a.blueprint != shop {
+		t.Errorf("blueprint = %v, want %v", a.blueprint, shop)
+	}
+	if a.info.Compute != "main" {
+		t.Errorf("Compute = %q, want %q", a.info.Compute, "main")
+	}
+}
+
+func TestCreateBlueprintExists(t *testing.T) {
+	w := serveMessage(t, newServer(t, &fakeAgent{err: agent.ErrBlueprintExists}), http.MethodPut, agent.BlueprintPath(shop), agent.MediaTypeBlueprintInfo, agent.BlueprintInfo{Compute: "main"})
+	checkError(t, w, agent.ErrorCodeBlueprintExists)
+}
+
+func TestCreateBlueprintInvalidID(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serveMessage(t, newServer(t, a), http.MethodPut, agent.BlueprintPath(manifest.BlueprintID{Name: "acme/shop", Version: "latest"}), agent.MediaTypeBlueprintInfo, agent.BlueprintInfo{Compute: "main"})
+	checkError(t, w, agent.ErrorCodeBadRequest)
+	if a.blueprint != (manifest.BlueprintID{}) {
+		t.Errorf("blueprint = %v, want none", a.blueprint)
+	}
+}
+
+func TestReadBlueprint(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{}), http.MethodGet, agent.BlueprintPath(shop), "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	var b agent.Blueprint
+	decode(t, w, agent.MediaTypeBlueprint, &b)
+	if b.ID != shop {
+		t.Errorf("ID = %v, want %v", b.ID, shop)
+	}
+	if !b.Started {
+		t.Errorf("Started = false, want true")
+	}
+}
+
+func TestReadBlueprintNotFound(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrBlueprintNotFound}), http.MethodGet, agent.BlueprintPath(shop), "", nil)
+	checkError(t, w, agent.ErrorCodeBlueprintNotFound)
+}
+
+func TestStartBlueprint(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodPost, agent.BlueprintStartPath(shop), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.called != "StartBlueprint" {
+		t.Errorf("called = %q, want %q", a.called, "StartBlueprint")
+	}
+	if a.blueprint != shop {
+		t.Errorf("blueprint = %v, want %v", a.blueprint, shop)
+	}
+}
+
+func TestStartBlueprintStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrBlueprintStarted}), http.MethodPost, agent.BlueprintStartPath(shop), "", nil)
+	checkError(t, w, agent.ErrorCodeBlueprintStarted)
+}
+
+func TestStopBlueprint(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodPost, agent.BlueprintStopPath(shop), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.called != "StopBlueprint" {
+		t.Errorf("called = %q, want %q", a.called, "StopBlueprint")
+	}
+	if a.blueprint != shop {
+		t.Errorf("blueprint = %v, want %v", a.blueprint, shop)
+	}
+}
+
+func TestStopBlueprintNotStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrBlueprintNotStarted}), http.MethodPost, agent.BlueprintStopPath(shop), "", nil)
+	checkError(t, w, agent.ErrorCodeBlueprintNotStarted)
+}
+
+func TestRemoveBlueprint(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodDelete, agent.BlueprintPath(shop), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.called != "RemoveBlueprint" {
+		t.Errorf("called = %q, want %q", a.called, "RemoveBlueprint")
+	}
+	if a.blueprint != shop {
+		t.Errorf("blueprint = %v, want %v", a.blueprint, shop)
+	}
+}
+
+func TestRemoveBlueprintStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrBlueprintStarted}), http.MethodDelete, agent.BlueprintPath(shop), "", nil)
+	checkError(t, w, agent.ErrorCodeBlueprintStarted)
+}
+
+func TestRemoveBlueprintNotFound(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrBlueprintNotFound}), http.MethodDelete, agent.BlueprintPath(shop), "", nil)
+	checkError(t, w, agent.ErrorCodeBlueprintNotFound)
+}
+
+func TestBlueprintClosed(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrClosed}), http.MethodGet, agent.BlueprintListPath(), "", nil)
+	checkError(t, w, agent.ErrorCodeUnavailable)
 }

@@ -1,250 +1,176 @@
 package server
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
+	"github.com/cruciblehq/utils-go/httpx"
 )
 
-type fakeContainer struct {
-	started  bool
-	output   string
-	exitCode int
-	err      error
-}
+func TestCreateContainer(t *testing.T) {
+	a := &fakeAgent{}
 
-func (f *fakeContainer) Start(context.Context) error {
-	if f.err != nil {
-		return f.err
+	w := serveMessage(t, newServer(t, a), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa", Options: agent.ExecOptions{Workdir: "/app"}})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusCreated)
 	}
-	if f.started {
-		return errors.New("container already started")
+	if loc := w.Header().Get(httpx.HeaderLocation); loc != agent.ContainerPath("c1") {
+		t.Errorf("Location = %q, want %q", loc, agent.ContainerPath("c1"))
 	}
-	f.started = true
-	return nil
-}
-func (f *fakeContainer) Stop(context.Context) error {
-	return f.err
-}
-
-func (f *fakeContainer) Exec(_ context.Context, stdout, _ io.Writer, _ string, _ agent.ExecOptions) (int, error) {
-	if f.err != nil {
-		return 0, f.err
+	var c agent.Container
+	decode(t, w, agent.MediaTypeContainer, &c)
+	if c.ID != "c1" {
+		t.Errorf("ID = %q, want %q", c.ID, "c1")
 	}
-	_, _ = io.WriteString(stdout, f.output)
-	return f.exitCode, nil
-}
-
-func (f *fakeContainer) Copy(context.Context, io.Reader) error {
-	return f.err
-}
-
-func (f *fakeContainer) Configure(context.Context, agent.ImageConfig) error {
-	return f.err
-}
-
-func (f *fakeContainer) Inspect(context.Context) (agent.ImageConfig, error) {
-	if f.err != nil {
-		return agent.ImageConfig{}, f.err
+	if a.image != "sha256:aaa" {
+		t.Errorf("image = %q, want %q", a.image, "sha256:aaa")
 	}
-	return agent.ImageConfig{User: "container"}, nil
-}
-
-func (f *fakeContainer) Commit(context.Context, string) (agent.ImageID, error) {
-	if f.err != nil {
-		return "", f.err
-	}
-	return "img:committed", nil
-}
-
-func (f *fakeContainer) Destroy(context.Context) error {
-	return f.err
-}
-
-func TestLoad(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	id := loadContainer(t, srv.URL)
-	if id == "" {
-		t.Fatal("empty container handle")
+	if a.opts.Workdir != "/app" {
+		t.Errorf("Workdir = %q, want %q", a.opts.Workdir, "/app")
 	}
 }
 
-func TestStart(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestCreateContainerImageNotFound(t *testing.T) {
+	w := serveMessage(t, newServer(t, &fakeAgent{err: agent.ErrImageNotFound}), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa"})
+	checkError(t, w, agent.ErrorCodeImageNotFound)
+}
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointStart), agent.MediaTypeStartRequest, agent.StartRequest{ID: id})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
+func TestCreateContainerBadRequest(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo.With(agent.BodyFormat), []byte("{bad"))
+	checkError(t, w, agent.ErrorCodeBadRequest)
+}
+
+func TestStartContainer(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodPost, agent.ContainerStartPath("c1"), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.called != "StartContainer" {
+		t.Errorf("called = %q, want %q", a.called, "StartContainer")
+	}
+	if a.container != "c1" {
+		t.Errorf("container = %q, want %q", a.container, "c1")
 	}
 }
 
-func TestExec(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestStartContainerStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrContainerStarted}), http.MethodPost, agent.ContainerStartPath("c1"), "", nil)
+	checkError(t, w, agent.ErrorCodeContainerStarted)
+}
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointStart), agent.MediaTypeStartRequest, agent.StartRequest{ID: id})
-	resp.Body.Close()
+func TestStartContainerNotFound(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrContainerNotFound}), http.MethodPost, agent.ContainerStartPath("c1"), "", nil)
+	checkError(t, w, agent.ErrorCodeContainerNotFound)
+}
 
-	resp = post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointExec), agent.MediaTypeExecRequest,
-		agent.ExecRequest{ID: id, Command: "echo hello"})
-	var gotOutput strings.Builder
-	var exitSeen bool
-	for _, msg := range execMessages(t, resp) {
-		switch msg.Type {
-		case agent.ExecOutput:
-			gotOutput.Write(msg.Data)
-		case agent.ExecExit:
-			exitSeen = true
-			if msg.Code != 0 {
-				t.Errorf("exit code = %d, want 0", msg.Code)
-			}
-		}
+func TestStopContainer(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodPost, agent.ContainerStopPath("c1"), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
 	}
-	if gotOutput.String() != "hello\n" {
-		t.Errorf("exec output = %q, want %q", gotOutput.String(), "hello\n")
+	if a.called != "StopContainer" {
+		t.Errorf("called = %q, want %q", a.called, "StopContainer")
 	}
-	if !exitSeen {
-		t.Error("no terminal exit message")
+	if a.container != "c1" {
+		t.Errorf("container = %q, want %q", a.container, "c1")
 	}
 }
 
-func TestDestroy(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestStopContainerNotStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrContainerNotStarted}), http.MethodPost, agent.ContainerStopPath("c1"), "", nil)
+	checkError(t, w, agent.ErrorCodeContainerNotStarted)
+}
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointDestroy), agent.MediaTypeDestroyRequest, agent.DestroyRequest{ID: id})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
+func TestImportContainerFiles(t *testing.T) {
+	a := &fakeAgent{}
+
+	w := serve(newServer(t, a), http.MethodPost, agent.ContainerFilesPath("c1"), agent.MediaTypeFileTree.String(), []byte("tar"))
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.container != "c1" {
+		t.Errorf("container = %q, want %q", a.container, "c1")
+	}
+	if a.body != "tar" {
+		t.Errorf("body = %q, want %q", a.body, "tar")
 	}
 }
 
-func TestStartAfterDestroy(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestImportContainerFilesWrongMediaType(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.ContainerFilesPath("c1"), agent.MediaTypeImageArchive.String(), []byte("tar"))
+	checkError(t, w, agent.ErrorCodeBadRequest)
+}
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointDestroy), agent.MediaTypeDestroyRequest, agent.DestroyRequest{ID: id})
-	resp.Body.Close()
-
-	resp = post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointStart), agent.MediaTypeStartRequest, agent.StartRequest{ID: id})
-	var opErr agent.Error
-	decodeBody(t, resp, &opErr)
-	if opErr.Code != agent.ErrorCodeNotFound {
-		t.Errorf("error code = %q, want %q", opErr.Code, agent.ErrorCodeNotFound)
+func TestReadContainerImageConfig(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{}), http.MethodGet, agent.ContainerImageConfigPath("c1"), "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	var cfg agent.ImageConfig
+	decode(t, w, agent.MediaTypeImageConfig, &cfg)
+	if cfg.User != "container" {
+		t.Errorf("User = %q, want %q", cfg.User, "container")
 	}
 }
 
-func TestStop(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestUpdateContainerImageConfig(t *testing.T) {
+	a := &fakeAgent{}
 
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointStop), agent.MediaTypeStopRequest, agent.StopRequest{ID: id})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
+	w := serveMessage(t, newServer(t, a), http.MethodPatch, agent.ContainerImageConfigPath("c1"), agent.MediaTypeImageConfig, agent.ImageConfig{User: "app"})
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.config.User != "app" {
+		t.Errorf("User = %q, want %q", a.config.User, "app")
 	}
 }
 
-func TestCopy(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
+func TestCommitContainer(t *testing.T) {
+	a := &fakeAgent{}
 
-	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCopy), agent.MediaTypeCopyRequest, agent.CopyRequest{ID: id}, agent.MediaTypeLayer, "tar")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
+	w := serveMessage(t, newServer(t, a), http.MethodPost, agent.ContainerCommitPath("c1"), agent.MediaTypeCommitRequest, agent.CommitRequest{CreatedBy: "crux"})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusCreated)
+	}
+	if loc := w.Header().Get(httpx.HeaderLocation); loc != agent.ImagePath("sha256:bbb") {
+		t.Errorf("Location = %q, want %q", loc, agent.ImagePath("sha256:bbb"))
+	}
+	var img agent.Image
+	decode(t, w, agent.MediaTypeImage, &img)
+	if img.ID != "sha256:bbb" {
+		t.Errorf("ID = %q, want %q", img.ID, "sha256:bbb")
+	}
+	if a.createdBy != "crux" {
+		t.Errorf("createdBy = %q, want %q", a.createdBy, "crux")
 	}
 }
 
-func TestCopyNotFound(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
+func TestRemoveContainer(t *testing.T) {
+	a := &fakeAgent{}
 
-	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCopy), agent.MediaTypeCopyRequest, agent.CopyRequest{ID: "nope"}, agent.MediaTypeLayer, "x")
-	var e agent.Error
-	decodeBody(t, resp, &e)
-	if e.Code != agent.ErrorCodeNotFound {
-		t.Errorf("code = %q, want %q", e.Code, agent.ErrorCodeNotFound)
+	w := serve(newServer(t, a), http.MethodDelete, agent.ContainerPath("c1"), "", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	if a.called != "RemoveContainer" {
+		t.Errorf("called = %q, want %q", a.called, "RemoveContainer")
+	}
+	if a.container != "c1" {
+		t.Errorf("container = %q, want %q", a.container, "c1")
 	}
 }
 
-func TestCommit(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCommit), agent.MediaTypeCommitRequest, agent.CommitRequest{ID: id, By: "me"})
-	var cr agent.CommitResponse
-	decodeBody(t, resp, &cr)
-	if cr.Image != "img:committed" {
-		t.Errorf("ref = %q, want %q", cr.Image, "img:committed")
-	}
+func TestRemoveContainerStarted(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrContainerStarted}), http.MethodDelete, agent.ContainerPath("c1"), "", nil)
+	checkError(t, w, agent.ErrorCodeContainerStarted)
 }
 
-func TestConfigure(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointConfig), agent.MediaTypeConfigureRequest,
-		agent.ConfigureRequest{ID: id, Config: agent.ImageConfig{User: "x"}})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
-	}
-}
-
-func TestInspectContainer(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-	id := loadContainer(t, srv.URL)
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointInspectContainer), agent.MediaTypeInspectContainerRequest,
-		agent.InspectContainerRequest{ID: id})
-	var ir agent.InspectContainerResponse
-	decodeBody(t, resp, &ir)
-	if ir.Config.User != "container" {
-		t.Errorf("user = %q, want %q", ir.Config.User, "container")
-	}
-}
-
-func TestStartMissingID(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointStart), agent.MediaTypeStartRequest, agent.StartRequest{ID: ""})
-	var e agent.Error
-	decodeBody(t, resp, &e)
-	if e.Code != agent.ErrorCodeBadRequest {
-		t.Errorf("code = %q, want %q", e.Code, agent.ErrorCodeBadRequest)
-	}
-}
-
-func TestCopyMissingID(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, enrolled(), Build{}))
-	defer srv.Close()
-
-	resp := postData(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCopy), agent.MediaTypeCopyRequest, agent.CopyRequest{}, agent.MediaTypeLayer, "x")
-	var e agent.Error
-	decodeBody(t, resp, &e)
-	if e.Code != agent.ErrorCodeBadRequest {
-		t.Errorf("code = %q, want %q", e.Code, agent.ErrorCodeBadRequest)
-	}
+func TestRemoveContainerNotFound(t *testing.T) {
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrContainerNotFound}), http.MethodDelete, agent.ContainerPath("c1"), "", nil)
+	checkError(t, w, agent.ErrorCodeContainerNotFound)
 }

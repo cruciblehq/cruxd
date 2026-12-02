@@ -1,4 +1,4 @@
-package identity
+package server
 
 import (
 	"crypto/ed25519"
@@ -38,8 +38,17 @@ const enrollCertLifetime = 365 * 24 * time.Hour
 
 // Identity of the agent, backed by a state directory.
 //
-// Safe for concurrent use. TLS reads the certificate and revocation list on
-// every handshake while handlers may install a certificate or a newer list.
+// The agent starts unenrolled. It reads the enrollment data crux placed on the
+// instance, generates its own Ed25519 key, and serves TLS with a certificate
+// it signs itself. crux enrolls it by signing an agent certificate, which
+// names the instance, with the root. Installing that certificate saves the
+// key, certificate, instance identifier, root, and revocation list to the
+// state directory and deletes the enrollment data, so the token cannot be
+// used again. From then on the agent loads its identity from the state
+// directory, and trust only changes through newer revocation lists that crux
+// sends over mutual TLS. Safe for concurrent use. TLS reads the certificate
+// and revocation list on every handshake while handlers may install a
+// certificate or a newer list.
 type Identity struct {
 	dir        string               // State directory.
 	enrollment string               // Path of the enrollment data.
@@ -59,7 +68,7 @@ type Identity struct {
 // key is generated. An empty enrollment means there is no enrollment data.
 // Returns [ErrNoEnrollment] when the agent is not enrolled and has no
 // enrollment data.
-func Load(dir, enrollment string) (*Identity, error) {
+func LoadIdentity(dir, enrollment string) (*Identity, error) {
 	if _, err := os.Stat(filepath.Join(dir, certFile)); err == nil {
 		id, err := load(dir)
 		if err != nil {
@@ -124,11 +133,11 @@ func load(dir string) (*Identity, error) {
 func loadKey(dir string) (ed25519.PrivateKey, error) {
 	der, err := os.ReadFile(filepath.Join(dir, keyName))
 	if err != nil {
-		return nil, crex.Wrap(ErrInvalidState, err)
+		return nil, crex.Wrap(ErrInvalidIdentity, err)
 	}
 	key, err := trust.DecodeKey(der)
 	if err != nil {
-		return nil, crex.Wrap(ErrInvalidState, err)
+		return nil, crex.Wrap(ErrInvalidIdentity, err)
 	}
 	return key, nil
 }
@@ -137,7 +146,7 @@ func loadKey(dir string) (ed25519.PrivateKey, error) {
 func loadInstanceID(dir string) (trust.InstanceID, error) {
 	data, err := os.ReadFile(filepath.Join(dir, instanceFile))
 	if err != nil {
-		return "", crex.Wrap(ErrInvalidState, err)
+		return "", crex.Wrap(ErrInvalidIdentity, err)
 	}
 	id := trust.InstanceID(data)
 	if err := id.Validate(); err != nil {
@@ -150,11 +159,11 @@ func loadInstanceID(dir string) (trust.InstanceID, error) {
 func loadCertificate(dir, name string) (*x509.Certificate, error) {
 	der, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
-		return nil, crex.Wrap(ErrInvalidState, err)
+		return nil, crex.Wrap(ErrInvalidIdentity, err)
 	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, crex.Wrap(ErrInvalidState, err)
+		return nil, crex.Wrap(ErrInvalidIdentity, err)
 	}
 	return cert, nil
 }
@@ -163,7 +172,7 @@ func loadCertificate(dir, name string) (*x509.Certificate, error) {
 func loadRevocations(dir string, root *x509.Certificate) (*x509.RevocationList, error) {
 	der, err := os.ReadFile(filepath.Join(dir, revocationsFile))
 	if err != nil {
-		return nil, crex.Wrap(ErrInvalidState, err)
+		return nil, crex.Wrap(ErrInvalidIdentity, err)
 	}
 	return trust.ParseRevocations(der, root)
 }
@@ -217,28 +226,31 @@ func (i *Identity) Enrolled() bool {
 }
 
 // Returns the certificate the agent presents in TLS.
-func (i *Identity) Certificate() *tls.Certificate {
+func (i *Identity) certificate() *tls.Certificate {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.cert
 }
 
-// Returns the root certificate.
-func (i *Identity) Root() *x509.Certificate {
-	return i.root
-}
-
 // Returns the newest revocation list the agent has seen.
-func (i *Identity) Revocations() *x509.RevocationList {
+func (i *Identity) revocations() *x509.RevocationList {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.crl
 }
 
+// Returns the TLS config the agent serves with.
+//
+// The config reads the certificate and revocation list on every handshake, so
+// it follows enrollment and newer lists without being rebuilt.
+func (i *Identity) tlsConfig() *tls.Config {
+	return trust.ServerConfig(i.certificate, i.root, i.revocations)
+}
+
 // Returns the token proof for the TLS session in state.
 //
 // Returns [ErrAlreadyEnrolled] once the token has been used.
-func (i *Identity) Proof(state tls.ConnectionState) (trust.Proof, error) {
+func (i *Identity) proof(state tls.ConnectionState) (trust.Proof, error) {
 	i.mu.RLock()
 	token := i.token
 	i.mu.RUnlock()
@@ -253,7 +265,7 @@ func (i *Identity) Proof(state tls.ConnectionState) (trust.Proof, error) {
 }
 
 // Returns a DER certificate request for the agent key and the instance name.
-func (i *Identity) Request() ([]byte, error) {
+func (i *Identity) request() ([]byte, error) {
 	return x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
 		Subject:  pkix.Name{CommonName: i.instance.Name()},
 		DNSNames: []string{i.instance.Name()},
@@ -265,8 +277,10 @@ func (i *Identity) Request() ([]byte, error) {
 // The certificate must hold the agent key and pass the same checks crux
 // applies when it connects. The identity is saved before the enrollment data
 // is deleted, so a crash in between leaves the agent enrolled. Returns
-// [ErrAlreadyEnrolled] when a certificate is already installed.
-func (i *Identity) Install(der []byte) error {
+// [ErrAlreadyEnrolled] when a certificate is already installed, and
+// [ErrInvalidCertificate] when the certificate does not hold the agent key or
+// does not pass the checks.
+func (i *Identity) install(der []byte) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.token == nil {
@@ -275,10 +289,10 @@ func (i *Identity) Install(der []byte) error {
 
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return crex.Wrap(ErrInvalidCert, err)
+		return crex.Wrap(ErrInvalidCertificate, err)
 	}
 	if !i.key.Public().(ed25519.PublicKey).Equal(cert.PublicKey) {
-		return crex.Newf(ErrInvalidCert, "certificate key does not match the agent key on instance %q", i.instance)
+		return crex.Newf(ErrInvalidCertificate, "certificate key does not match the agent key on instance %q", i.instance)
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(i.root)
@@ -288,7 +302,7 @@ func (i *Identity) Install(der []byte) error {
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	if err != nil {
-		return crex.Wrap(ErrInvalidCert, err)
+		return crex.Wrap(ErrInvalidCertificate, err)
 	}
 	if err := trust.VerifyServer(chains, i.crl); err != nil {
 		return err
@@ -310,7 +324,7 @@ func (i *Identity) Install(der []byte) error {
 // An older or equal list is ignored. Before enrollment the list is kept only
 // in memory, and enrollment saves it. Returns an error when the list is not
 // valid.
-func (i *Identity) UpdateRevocations(der []byte) error {
+func (i *Identity) updateRevocations(der []byte) error {
 	crl, err := trust.ParseRevocations(der, i.root)
 	if err != nil {
 		return err

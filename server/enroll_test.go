@@ -1,36 +1,44 @@
 package server
 
 import (
-	"bytes"
-	"errors"
-	"fmt"
+	"crypto/x509"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/cruciblehq/spec/agent"
 	"github.com/cruciblehq/spec/trust"
-	"github.com/cruciblehq/utils-go/httpx"
+	"github.com/cruciblehq/utils-go/codec"
 )
 
 func TestEnroll(t *testing.T) {
-	srv := httptest.NewTLSServer(New(&fakeAgent{}, &fakeIdentity{unenrolled: true}, Build{}))
+	id, _, instance := unenrolledIdentity(t)
+	srv := httptest.NewTLSServer(New(&fakeAgent{}, id, Build{}))
 	defer srv.Close()
 
-	resp, err := srv.Client().Post(fmt.Sprintf("%s%s", srv.URL, agent.EndpointEnroll), agent.MediaTypeEnrollRequest.With(agent.BodyFormat), strings.NewReader("{}"))
+	resp, err := srv.Client().Post(srv.URL+agent.EnrollPath(), "", nil)
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
-
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
 	var er agent.EnrollResponse
-	decodeBody(t, resp, &er)
-	if !bytes.Equal(er.Request, []byte("request")) {
-		t.Errorf("Request = %q, want %q", er.Request, "request")
+	if err := codec.Decode(data, &er, agent.BodyFormat); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	csr, err := x509.ParseCertificateRequest(er.Request)
+	if err != nil {
+		t.Fatalf("parse request: %v", err)
+	}
+	if len(csr.DNSNames) != 1 || csr.DNSNames[0] != instance.Name() {
+		t.Errorf("DNSNames = %v, want [%s]", csr.DNSNames, instance.Name())
 	}
 	if er.Proof.Type != trust.ProofToken {
 		t.Errorf("Proof.Type = %q, want %q", er.Proof.Type, trust.ProofToken)
@@ -38,77 +46,9 @@ func TestEnroll(t *testing.T) {
 }
 
 func TestEnrollWithoutTLS(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, &fakeIdentity{unenrolled: true}, Build{}))
-	defer srv.Close()
+	id, _, _ := unenrolledIdentity(t)
+	s := New(&fakeAgent{}, id, Build{})
 
-	resp, err := http.Post(fmt.Sprintf("%s%s", srv.URL, agent.EndpointEnroll), agent.MediaTypeEnrollRequest.With(agent.BodyFormat), strings.NewReader("{}"))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
-}
-
-func TestEnrollProofFails(t *testing.T) {
-	srv := httptest.NewTLSServer(New(&fakeAgent{}, &fakeIdentity{unenrolled: true, err: errors.New("no token")}, Build{}))
-	defer srv.Close()
-
-	resp, err := srv.Client().Post(fmt.Sprintf("%s%s", srv.URL, agent.EndpointEnroll), agent.MediaTypeEnrollRequest.With(agent.BodyFormat), strings.NewReader("{}"))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", resp.StatusCode)
-	}
-}
-
-func TestCertify(t *testing.T) {
-	id := &fakeIdentity{unenrolled: true}
-	srv := httptest.NewServer(New(&fakeAgent{}, id, Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCertify), agent.MediaTypeCertifyRequest, agent.CertifyRequest{Certificate: []byte("cert")})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if ct, want := resp.Header.Get(httpx.HeaderContentType), agent.MediaTypeCertifyResponse.With(agent.BodyFormat); ct != want {
-		t.Errorf("Content-Type = %q, want %q", ct, want)
-	}
-	if !bytes.Equal(id.installed, []byte("cert")) {
-		t.Errorf("installed = %q, want %q", id.installed, "cert")
-	}
-}
-
-func TestCertifyRejected(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, &fakeIdentity{unenrolled: true, err: errors.New("bad certificate")}, Build{}))
-	defer srv.Close()
-
-	resp := post(t, fmt.Sprintf("%s%s", srv.URL, agent.EndpointCertify), agent.MediaTypeCertifyRequest, agent.CertifyRequest{Certificate: []byte("cert")})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
-	var opErr agent.Error
-	decodeBody(t, resp, &opErr)
-	if opErr.Code != agent.ErrorCodeBadRequest || opErr.Message != "bad certificate" {
-		t.Errorf("error = %+v, want bad_request with the install failure", opErr)
-	}
-}
-
-func TestCertifyBadRequest(t *testing.T) {
-	srv := httptest.NewServer(New(&fakeAgent{}, &fakeIdentity{unenrolled: true}, Build{}))
-	defer srv.Close()
-
-	resp, err := http.Post(fmt.Sprintf("%s%s", srv.URL, agent.EndpointCertify), agent.MediaTypeCertifyRequest.With(agent.BodyFormat), bytes.NewReader([]byte("{bad")))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
-	}
+	w := serve(s, http.MethodPost, agent.EnrollPath(), "", nil)
+	checkError(t, w, agent.ErrorCodeBadRequest)
 }

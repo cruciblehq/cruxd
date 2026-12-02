@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net/http"
 
@@ -9,74 +10,93 @@ import (
 
 // HTTP handler serving the agent protocol.
 //
-// Until the agent is enrolled, only the enrollment endpoints are served.
-// After that, image and blueprint operations go to the agent and container
-// operations to the live container (looked up from the registry). build is
-// reported during the handshake.
+// Until the agent is enrolled, only enrollment and certification are served.
+// After that, every other route goes to the agent, and build is reported
+// during the handshake.
 type Server struct {
-	mux        *http.ServeMux // HTTP request multiplexer for routing endpoints.
-	agent      agent.Agent    // Agent that runs image, container, and blueprint operations.
-	identity   Identity       // Agent identity enrolled through the server.
-	build      Build          // Build identity reported during handshake.
-	containers *registry      // Live containers by handle.
+	mux      *http.ServeMux // Routes requests to their handlers.
+	agent    agent.Agent    // Agent that handles images, containers, blueprints, and packages.
+	identity *Identity      // Agent identity enrolled through the server.
+	build    Build          // Build identity reported during the handshake.
 }
 
 // Creates a server for the agent protocol backed by a.
 //
-// a backs the image, container, and blueprint endpoints and identity the enrollment
-// endpoints. Both must be non-nil. build is reported during the handshake.
-func New(a agent.Agent, identity Identity, build Build) *Server {
+// a backs the routes of images, containers, blueprints, and packages, and
+// identity backs enrollment, certification, and the handshake. Both must be
+// non-nil. build is reported during the handshake.
+func New(a agent.Agent, identity *Identity, build Build) *Server {
 	s := &Server{
-		mux:        http.NewServeMux(),
-		agent:      a,
-		identity:   identity,
-		build:      build,
-		containers: newRegistry(),
+		mux:      http.NewServeMux(),
+		agent:    a,
+		identity: identity,
+		build:    build,
 	}
 
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointEnroll), s.enroll)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointCertify), s.certify)
+	s.handle(http.MethodGet, agent.PatternHealth, s.health)
+	s.handle(http.MethodPost, agent.PatternHandshake, s.handshake)
+	s.handle(http.MethodPost, agent.PatternEnroll, s.enroll)
+	s.handle(http.MethodPost, agent.PatternCertify, s.certify)
 
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointHealth), s.health)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointHandshake), s.handshake)
+	s.handle(http.MethodPost, agent.PatternImageList, s.importImage)
+	s.handle(http.MethodGet, agent.PatternImageArchive, s.exportImage)
+	s.handle(http.MethodGet, agent.PatternImageFiles, s.exportImageFiles)
+	s.handle(http.MethodGet, agent.PatternImageConfig, s.readImageConfig)
+	s.handle(http.MethodDelete, agent.PatternImage, s.removeImage)
 
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointImport), s.importImage)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointExport), s.exportImage)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointExtract), s.extractImage)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointInspect), s.inspectImage)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointRemove), s.removeImage)
+	s.handle(http.MethodPost, agent.PatternContainerList, s.createContainer)
+	s.handle(http.MethodPost, agent.PatternContainerStart, s.startContainer)
+	s.handle(http.MethodPost, agent.PatternContainerStop, s.stopContainer)
+	s.handle(http.MethodPost, agent.PatternContainerExec, s.execContainer)
+	s.handle(http.MethodPost, agent.PatternContainerFiles, s.importContainerFiles)
+	s.handle(http.MethodGet, agent.PatternContainerImageConfig, s.readContainerImageConfig)
+	s.handle(http.MethodPatch, agent.PatternContainerImageConfig, s.updateContainerImageConfig)
+	s.handle(http.MethodPost, agent.PatternContainerCommit, s.commitContainer)
+	s.handle(http.MethodDelete, agent.PatternContainer, s.removeContainer)
 
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointLoad), s.load)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointStart), s.start)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointStop), s.stop)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointExec), s.exec)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointCopy), s.copyLayer)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointCommit), s.commit)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointConfig), s.configure)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointInspectContainer), s.inspectContainer)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointDestroy), s.destroy)
+	s.handle(http.MethodGet, agent.PatternBlueprintList, s.listBlueprints)
+	s.handle(http.MethodPut, agent.PatternBlueprint, s.createBlueprint)
+	s.handle(http.MethodGet, agent.PatternBlueprint, s.readBlueprint)
+	s.handle(http.MethodPost, agent.PatternBlueprintStart, s.startBlueprint)
+	s.handle(http.MethodPost, agent.PatternBlueprintStop, s.stopBlueprint)
+	s.handle(http.MethodDelete, agent.PatternBlueprint, s.removeBlueprint)
 
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointApply), s.apply)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointImportPackage), s.importPackage)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointInspectBlueprint), s.inspectBlueprint)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointListBlueprints), s.listBlueprints)
-	s.mux.HandleFunc(fmt.Sprintf("POST %s", agent.EndpointDestroyBlueprint), s.destroyBlueprint)
+	s.handle(http.MethodPost, agent.PatternPackageList, s.importPackage)
 
 	return s
 }
 
-// Serves an HTTP request by routing it to the matching endpoint.
+// Routes requests with method on pattern to handler.
+func (s *Server) handle(method, pattern string, handler http.HandlerFunc) {
+	s.mux.HandleFunc(fmt.Sprintf("%s %s", method, pattern), handler)
+}
+
+// Returns the TLS config the server must be served with.
 //
-// Before enrollment, every endpoint except enrollment answers 403. After
-// enrollment, the enrollment endpoints answer 409.
+// The agent presents the certificate of its identity, and accepts clients
+// whose certificates chain to its root and are not revoked.
+func (s *Server) TLSConfig() *tls.Config {
+	return s.identity.tlsConfig()
+}
+
+// Serves an HTTP request by routing it to the matching handler.
+//
+// Before enrollment, every route except enrollment and certification answers
+// with [agent.ErrorCodeAgentNotEnrolled]. After enrollment, those two answer
+// with [agent.ErrorCodeAgentEnrolled].
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	enrolled := s.identity.Enrolled()
 	switch {
 	case !enrolled && !enrollmentPath(r.URL.Path):
-		http.Error(w, "agent is not enrolled", http.StatusForbidden)
+		writeError(w, agent.ErrorCodeAgentNotEnrolled, "agent is not enrolled")
 	case enrolled && enrollmentPath(r.URL.Path):
-		http.Error(w, "agent is already enrolled", http.StatusConflict)
+		writeError(w, agent.ErrorCodeAgentEnrolled, "agent is already enrolled")
 	default:
 		s.mux.ServeHTTP(w, r)
 	}
+}
+
+// Whether path is served before the agent is enrolled.
+func enrollmentPath(path string) bool {
+	return path == agent.PatternEnroll || path == agent.PatternCertify
 }

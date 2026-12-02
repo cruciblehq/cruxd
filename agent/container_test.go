@@ -1,45 +1,106 @@
 package agent
 
 import (
-	"slices"
+	"bytes"
+	"context"
+	"errors"
 	"testing"
 
-	"github.com/opencontainers/runtime-spec/specs-go"
+	containerd "github.com/containerd/containerd/v2/client"
 
 	"github.com/cruciblehq/spec/agent"
 )
 
-func TestApplyProcessOptions(t *testing.T) {
-	proc := &specs.Process{Env: []string{"A=base", "B=base"}, Cwd: "/"}
-	opts := &agent.ExecOptions{Env: map[string]string{"B": "set", "C": "set"}, Workdir: "/app", User: "1000:2000"}
-	if err := applyProcessOptions(proc, opts); err != nil {
-		t.Fatalf("applyProcessOptions() = %v", err)
+type startedTask struct {
+	containerd.Task
+}
+
+func addContainer(c *Client, started bool) agent.ContainerID {
+	ctr := &container{id: "c1"}
+	if started {
+		ctr.task = startedTask{}
 	}
-	want := []string{"A=base", "B=set", "C=set"}
-	if !slices.Equal(proc.Env, want) {
-		t.Errorf("Env = %v, want %v", proc.Env, want)
-	}
-	if proc.Cwd != "/app" {
-		t.Errorf("Cwd = %q, want %q", proc.Cwd, "/app")
-	}
-	if proc.User.UID != 1000 || proc.User.GID != 2000 {
-		t.Errorf("User = %d:%d, want 1000:2000", proc.User.UID, proc.User.GID)
+	c.containers[ctr.id] = ctr
+	return ctr.id
+}
+
+func TestContainerNotFound(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.container("missing"); !errors.Is(err, agent.ErrContainerNotFound) {
+		t.Errorf("container() = %v, want %v", err, agent.ErrContainerNotFound)
 	}
 }
 
-func TestApplyProcessOptionsEmpty(t *testing.T) {
-	proc := &specs.Process{Env: []string{"A=base"}, Cwd: "/", User: specs.User{UID: 5, GID: 6}}
-	if err := applyProcessOptions(proc, &agent.ExecOptions{}); err != nil {
-		t.Fatalf("applyProcessOptions() = %v", err)
-	}
-	if !slices.Equal(proc.Env, []string{"A=base"}) || proc.Cwd != "/" || proc.User.UID != 5 || proc.User.GID != 6 {
-		t.Errorf("process = %+v, want it unchanged", proc)
+func TestCreateContainerClosed(t *testing.T) {
+	c := testClient(t)
+	c.closed.Store(true)
+	if _, err := c.CreateContainer(context.Background(), "sha256:def", agent.ExecOptions{}); !errors.Is(err, agent.ErrClosed) {
+		t.Errorf("CreateContainer() = %v, want %v", err, agent.ErrClosed)
 	}
 }
 
-func TestApplyProcessOptionsRejectsBadUser(t *testing.T) {
-	proc := &specs.Process{}
-	if err := applyProcessOptions(proc, &agent.ExecOptions{User: "root"}); err == nil {
-		t.Error("applyProcessOptions() = nil, want an error")
+func TestStartContainerStarted(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(c, true)
+	if err := c.StartContainer(context.Background(), id); !errors.Is(err, agent.ErrContainerStarted) {
+		t.Errorf("StartContainer() = %v, want %v", err, agent.ErrContainerStarted)
+	}
+}
+
+func TestStartContainerNotFound(t *testing.T) {
+	c := testClient(t)
+	if err := c.StartContainer(context.Background(), "missing"); !errors.Is(err, agent.ErrContainerNotFound) {
+		t.Errorf("StartContainer() = %v, want %v", err, agent.ErrContainerNotFound)
+	}
+}
+
+func TestStopContainerNotStarted(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(c, false)
+	if err := c.StopContainer(context.Background(), id); !errors.Is(err, agent.ErrContainerNotStarted) {
+		t.Errorf("StopContainer() = %v, want %v", err, agent.ErrContainerNotStarted)
+	}
+}
+
+func TestExecContainerNotStarted(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(c, false)
+	var out bytes.Buffer
+	if _, err := c.ExecContainer(context.Background(), id, &out, &out, "true", agent.ExecOptions{}); !errors.Is(err, agent.ErrContainerNotStarted) {
+		t.Errorf("ExecContainer() = %v, want %v", err, agent.ErrContainerNotStarted)
+	}
+}
+
+func TestRemoveContainerStarted(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(c, true)
+	if err := c.RemoveContainer(context.Background(), id); !errors.Is(err, agent.ErrContainerStarted) {
+		t.Errorf("RemoveContainer() = %v, want %v", err, agent.ErrContainerStarted)
+	}
+	if _, err := c.container(id); err != nil {
+		t.Errorf("container() after a refused removal = %v, want nil", err)
+	}
+}
+
+func TestRemoveContainerNotFound(t *testing.T) {
+	c := testClient(t)
+	if err := c.RemoveContainer(context.Background(), "missing"); !errors.Is(err, agent.ErrContainerNotFound) {
+		t.Errorf("RemoveContainer() = %v, want %v", err, agent.ErrContainerNotFound)
+	}
+}
+
+func TestUpdateContainerImageConfig(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(c, false)
+	cfg := agent.ImageConfig{Cmd: []string{"serve"}}
+	if err := c.UpdateContainerImageConfig(context.Background(), id, cfg); err != nil {
+		t.Fatalf("UpdateContainerImageConfig() = %v", err)
+	}
+	got, err := c.ReadContainerImageConfig(context.Background(), id)
+	if err != nil {
+		t.Fatalf("ReadContainerImageConfig() = %v", err)
+	}
+	if len(got.Cmd) != 1 || got.Cmd[0] != "serve" {
+		t.Errorf("Cmd = %v, want %v", got.Cmd, cfg.Cmd)
 	}
 }
