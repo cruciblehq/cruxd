@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/cruciblehq/spec/agent"
@@ -20,8 +21,15 @@ func writeError(w http.ResponseWriter, code agent.ErrorCode, message string) {
 }
 
 // Writes err as an [agent.Error], with the code [classify] gives it.
+//
+// Internal errors are also logged, since they are failures of the agent and
+// not of the request.
 func fail(w http.ResponseWriter, err error) {
-	writeError(w, classify(err), err.Error())
+	code := classify(err)
+	if code == agent.ErrorCodeInternalError {
+		slog.Error("request failed", "error", err.Error())
+	}
+	writeError(w, code, err.Error())
 }
 
 // Returns the error code of err.
