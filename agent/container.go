@@ -266,7 +266,9 @@ func (c *Client) container(id agent.ContainerID) (*container, func(), error) {
 	if l, ok := c.leases[ctr.lease]; ok {
 		return ctr, c.use(l), nil
 	}
-	return ctr, func() {}, nil
+	return ctr, func() {
+		// The workers of blueprints belong to no lease, so there is nothing to release.
+	}, nil
 }
 
 // Creates a container from the image in namespace.

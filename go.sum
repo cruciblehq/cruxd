@@ -45,8 +45,8 @@ github.com/containerd/ttrpc v1.2.7 h1:qIrroQvuOL9HQ1X6KHe2ohc7p+HP/0VE6XPU7elJRq
 github.com/containerd/ttrpc v1.2.7/go.mod h1:YCXHsb32f+Sq5/72xHubdiJRQY9inL4a4ZQrAbN1q9o=
 github.com/containerd/typeurl/v2 v2.2.3 h1:yNA/94zxWdvYACdYO8zofhrTVuQY73fFU1y++dYSw40=
 github.com/containerd/typeurl/v2 v2.2.3/go.mod h1:95ljDnPfD3bAbDJRugOiShd/DlAAsxGtUBhJxIn7SCk=
-github.com/cruciblehq/spec v0.0.0-20261204220109-7724e236fc38 h1:OeED26N5NBTUYNAbMtDdAAsLZ/BDsr+VBUOTXHcK3jU=
-github.com/cruciblehq/spec v0.0.0-20261204220109-7724e236fc38/go.mod h1:T+pjyUBTt2VnJYWs3R7JpEAs7ARRgGqc92l7S6P2/DM=
+github.com/cruciblehq/spec v0.0.0-20261204221439-28571d56000a h1:nsNlv/aj2TqBGT/CY+0UDCXY0jQOb+GU1ydnwM4ZxiE=
+github.com/cruciblehq/spec v0.0.0-20261204221439-28571d56000a/go.mod h1:T+pjyUBTt2VnJYWs3R7JpEAs7ARRgGqc92l7S6P2/DM=
 github.com/cruciblehq/utils-go v0.0.0-20261204220032-b0020058cf23 h1:0bytgmCSd8E+96WxORpbI5Cq5yFFZ2tujLdAP/BnjRU=
 github.com/cruciblehq/utils-go v0.0.0-20261204220032-b0020058cf23/go.mod h1:o1/d5/TOuxjMuimpjfBefvWvKwNRq5PbVS6tqRjYzoo=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
