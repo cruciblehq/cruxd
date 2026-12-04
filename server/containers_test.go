@@ -11,7 +11,7 @@ import (
 func TestCreateContainer(t *testing.T) {
 	a := &fakeAgent{}
 
-	w := serveMessage(t, newServer(t, a), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa", Options: agent.ExecOptions{Workdir: "/app"}})
+	w := serveMessage(t, newServer(t, a), http.MethodPost, agent.LeaseContainerListPath("l1"), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa", Options: agent.ExecOptions{Workdir: "/app"}})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want %d", w.Code, http.StatusCreated)
 	}
@@ -23,6 +23,9 @@ func TestCreateContainer(t *testing.T) {
 	if c.ID != "c1" {
 		t.Errorf("ID = %q, want %q", c.ID, "c1")
 	}
+	if a.lease != "l1" {
+		t.Errorf("lease = %q, want %q", a.lease, "l1")
+	}
 	if a.image != "sha256:aaa" {
 		t.Errorf("image = %q, want %q", a.image, "sha256:aaa")
 	}
@@ -32,12 +35,12 @@ func TestCreateContainer(t *testing.T) {
 }
 
 func TestCreateContainerImageNotFound(t *testing.T) {
-	w := serveMessage(t, newServer(t, &fakeAgent{err: agent.ErrImageNotFound}), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa"})
+	w := serveMessage(t, newServer(t, &fakeAgent{err: agent.ErrImageNotFound}), http.MethodPost, agent.LeaseContainerListPath("l1"), agent.MediaTypeContainerInfo, agent.ContainerInfo{Image: "sha256:aaa"})
 	checkError(t, w, agent.ErrorCodeImageNotFound)
 }
 
 func TestCreateContainerBadRequest(t *testing.T) {
-	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.ContainerListPath(), agent.MediaTypeContainerInfo.With(agent.BodyFormat), []byte("{bad"))
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.LeaseContainerListPath("l1"), agent.MediaTypeContainerInfo.With(agent.BodyFormat), []byte("{bad"))
 	checkError(t, w, agent.ErrorCodeBadRequest)
 }
 

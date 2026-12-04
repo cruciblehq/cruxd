@@ -10,7 +10,7 @@ import (
 )
 
 // Imports the OCI image archive in the request body into the agent's image
-// store.
+// store, held by the lease the request path names.
 //
 // Answers 201 with the image and its path in the Location header.
 func (s *Server) importImage(w http.ResponseWriter, r *http.Request) {
@@ -18,7 +18,7 @@ func (s *Server) importImage(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	id, err := s.agent.ImportImage(r.Context(), r.Body)
+	id, err := s.agent.ImportImage(r.Context(), leaseID(r), r.Body)
 	if err != nil {
 		fail(w, err)
 		return
@@ -60,15 +60,6 @@ func (s *Server) readImageConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = httpx.Write(w, agent.MediaTypeImageConfig, agent.BodyFormat, http.StatusOK, cfg)
-}
-
-// Removes the image from the agent's image store.
-func (s *Server) removeImage(w http.ResponseWriter, r *http.Request) {
-	if err := s.agent.RemoveImage(r.Context(), imageID(r)); err != nil {
-		fail(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // Returns the identity of the image the request path names.

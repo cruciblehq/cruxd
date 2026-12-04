@@ -42,11 +42,11 @@ type replica struct {
 
 // Creates blueprint id on the instance from info, without starting it.
 //
-// The image of each service is put in the blueprint's store
-// ([Client.serviceImage]), and each must have an entrypoint or a command. The
-// blueprint is recorded, without its token, so [Client.Restore] creates it
-// again after a restart. Fails with an error wrapping
-// [agent.ErrBlueprintExists] when the instance has the blueprint, and
+// The image of each service is put in the blueprint's store ([Client.serviceImage]),
+// and each must have an entrypoint or a command. The blueprint is recorded,
+// without its token, so [Client.Restore] creates it again after a restart. The
+// package cache is trimmed afterwards ([Client.trimCache]). Fails with an error
+// wrapping [agent.ErrBlueprintExists] when the instance has the blueprint, and
 // [agent.ErrInvalidBlueprintInfo] when info is not valid.
 func (c *Client) CreateBlueprint(ctx context.Context, id manifest.BlueprintID, info agent.BlueprintInfo) error {
 	if err := c.checkOpen(); err != nil {
@@ -86,6 +86,7 @@ func (c *Client) CreateBlueprint(ctx context.Context, id manifest.BlueprintID, i
 	c.mu.Lock()
 	c.blueprints[id] = b
 	c.mu.Unlock()
+	c.trimCache()
 	return nil
 }
 

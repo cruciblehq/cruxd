@@ -19,6 +19,7 @@ const fakePackageDigest = "sha256:abc"
 
 type fakeAgent struct {
 	err       error
+	lease     agent.LeaseID
 	image     agent.ImageID
 	container agent.ContainerID
 	blueprint manifest.BlueprintID
@@ -32,7 +33,20 @@ type fakeAgent struct {
 	called    string
 }
 
-func (f *fakeAgent) ImportImage(_ context.Context, r io.Reader) (agent.ImageID, error) {
+func (f *fakeAgent) CreateLease(context.Context) (agent.LeaseID, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	return "l1", nil
+}
+
+func (f *fakeAgent) RemoveLease(_ context.Context, id agent.LeaseID) error {
+	f.lease = id
+	return f.err
+}
+
+func (f *fakeAgent) ImportImage(_ context.Context, lease agent.LeaseID, r io.Reader) (agent.ImageID, error) {
+	f.lease = lease
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return "", err
@@ -70,12 +84,8 @@ func (f *fakeAgent) ReadImageConfig(_ context.Context, image agent.ImageID) (age
 	return agent.ImageConfig{User: "image"}, nil
 }
 
-func (f *fakeAgent) RemoveImage(_ context.Context, image agent.ImageID) error {
-	f.image = image
-	return f.err
-}
-
-func (f *fakeAgent) CreateContainer(_ context.Context, image agent.ImageID, opts agent.ExecOptions) (agent.ContainerID, error) {
+func (f *fakeAgent) CreateContainer(_ context.Context, lease agent.LeaseID, image agent.ImageID, opts agent.ExecOptions) (agent.ContainerID, error) {
+	f.lease = lease
 	f.image = image
 	f.opts = opts
 	if f.err != nil {
@@ -278,7 +288,7 @@ func TestServeHTTPUnknownPath(t *testing.T) {
 }
 
 func TestServeHTTPWrongMethod(t *testing.T) {
-	w := serve(newServer(t, &fakeAgent{}), http.MethodGet, agent.ContainerListPath(), "", nil)
+	w := serve(newServer(t, &fakeAgent{}), http.MethodGet, agent.LeaseContainerListPath("l1"), "", nil)
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want %d", w.Code, http.StatusMethodNotAllowed)
 	}

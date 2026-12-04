@@ -22,9 +22,9 @@ type Server struct {
 
 // Creates a server for the agent protocol backed by a.
 //
-// a backs the routes of images, containers, blueprints, and packages, and
-// identity backs enrollment, certification, and the handshake. Both must be
-// non-nil. build is reported during the handshake.
+// a backs the routes of leases, images, containers, blueprints, and packages,
+// and identity backs enrollment, certification, and the handshake. Both must
+// be non-nil. build is reported during the handshake.
 func New(a agent.Agent, identity *Identity, build Build) *Server {
 	s := &Server{
 		mux:      http.NewServeMux(),
@@ -38,13 +38,15 @@ func New(a agent.Agent, identity *Identity, build Build) *Server {
 	s.handle(http.MethodPost, agent.PatternEnroll, s.enroll)
 	s.handle(http.MethodPost, agent.PatternCertify, s.certify)
 
-	s.handle(http.MethodPost, agent.PatternImageList, s.importImage)
+	s.handle(http.MethodPost, agent.PatternLeaseList, s.createLease)
+	s.handle(http.MethodDelete, agent.PatternLease, s.removeLease)
+	s.handle(http.MethodPost, agent.PatternLeaseImageList, s.importImage)
+	s.handle(http.MethodPost, agent.PatternLeaseContainerList, s.createContainer)
+
 	s.handle(http.MethodGet, agent.PatternImageArchive, s.exportImage)
 	s.handle(http.MethodGet, agent.PatternImageFiles, s.exportImageFiles)
 	s.handle(http.MethodGet, agent.PatternImageConfig, s.readImageConfig)
-	s.handle(http.MethodDelete, agent.PatternImage, s.removeImage)
 
-	s.handle(http.MethodPost, agent.PatternContainerList, s.createContainer)
 	s.handle(http.MethodPost, agent.PatternContainerStart, s.startContainer)
 	s.handle(http.MethodPost, agent.PatternContainerStop, s.stopContainer)
 	s.handle(http.MethodPost, agent.PatternContainerExec, s.execContainer)

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -63,11 +64,11 @@ func (c *Client) serviceImage(ctx context.Context, b *blueprint, s manifest.Ref,
 // Pulls the frozen reference ref and imports its image into the namespace of
 // ctx.
 //
-// The archive goes through the agent's archive cache. For a registry, token
-// is sent only if the registry issued it. An archive whose digest is not the
-// digest of the reference is refused with an error wrapping
-// [agent.ErrInvalidDigest]. Returns the imported image, named by the digest
-// of its manifest.
+// The archive goes through the agent's archive cache, which keeps only its
+// extracted copy once the image is imported. For a registry, token is sent
+// only if the registry issued it. An archive whose digest is not the digest
+// of the reference is refused with an error wrapping [agent.ErrInvalidDigest].
+// Returns the imported image, named by the digest of its manifest.
 func (c *Client) pullImage(ctx context.Context, ref *reference.Reference, token pullToken) (containerd.Image, error) {
 	var client *registry.Client
 	if !ref.IsLocal() {
@@ -90,7 +91,14 @@ func (c *Client) pullImage(ctx context.Context, ref *reference.Reference, token 
 	if !pulled.Equal(ref.Digest()) {
 		return nil, crex.Newf(agent.ErrInvalidDigest, "archive of %q has digest %q where %q is expected", ref, pulled, ref.Digest())
 	}
-	return c.importImageFile(ctx, filepath.Join(result.Extracted, manifest.ImageFile))
+	img, err := c.importImageFile(ctx, filepath.Join(result.Extracted, manifest.ImageFile))
+	if err != nil {
+		return nil, err
+	}
+	if err := c.cache.DeleteArchive(result.Digest); err != nil {
+		slog.Error("package archive was not removed from the cache", "digest", result.Digest, "error", err.Error())
+	}
+	return img, nil
 }
 
 // Imports the OCI image archive at path into the namespace of ctx and returns

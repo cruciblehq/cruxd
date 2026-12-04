@@ -19,25 +19,34 @@ import (
 	"github.com/cruciblehq/utils-go/crex"
 )
 
-// Imports an OCI image archive into the agent's image store.
+// Imports an OCI image archive into the agent's image store, held by the
+// lease.
 //
 // The archive must be in OCI tar format, as [Client.ExportImage] writes it.
 // When the archive holds several images, only the first is kept. The image is
 // named by the digest of its manifest and unpacked so all layer snapshots
-// exist.
-func (c *Client) ImportImage(ctx context.Context, r io.Reader) (agent.ImageID, error) {
+// exist. Fails with an error wrapping [agent.ErrLeaseNotFound] when there is
+// no such lease.
+func (c *Client) ImportImage(ctx context.Context, lease agent.LeaseID, r io.Reader) (agent.ImageID, error) {
 	if err := c.checkOpen(); err != nil {
 		return "", err
 	}
+	release, err := c.useLease(lease)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	img, err := c.importArchive(ctx, r)
 	if err != nil {
 		return "", err
 	}
+	id := agent.ImageID(img.Name())
+	c.holdImage(lease, id)
 	if err := img.Unpack(ctx, overlayfsSnapshotter); err != nil {
 		return "", crex.Wrap(ErrImport, err)
 	}
-	return agent.ImageID(img.Name()), nil
+	return id, nil
 }
 
 // Writes the image as an OCI tar archive to w.
@@ -49,6 +58,7 @@ func (c *Client) ExportImage(ctx context.Context, image agent.ImageID, w io.Writ
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
+	defer c.useImage(image)()
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	if _, err := c.image(ctx, image); err != nil {
 		return err
@@ -76,6 +86,7 @@ func (c *Client) ExportImageFiles(ctx context.Context, image agent.ImageID, path
 	if err := c.checkOpen(); err != nil {
 		return nil, err
 	}
+	defer c.useImage(image)()
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	img, err := c.image(ctx, image)
 	if err != nil {
@@ -109,6 +120,7 @@ func (c *Client) ReadImageConfig(ctx context.Context, image agent.ImageID) (agen
 	if err := c.checkOpen(); err != nil {
 		return agent.ImageConfig{}, err
 	}
+	defer c.useImage(image)()
 	ctx = namespaces.WithNamespace(ctx, c.namespace)
 	img, err := c.image(ctx, image)
 	if err != nil {
@@ -119,25 +131,6 @@ func (c *Client) ReadImageConfig(ctx context.Context, image agent.ImageID) (agen
 		return agent.ImageConfig{}, err
 	}
 	return cfg.Config, nil
-}
-
-// Removes the image from the store.
-//
-// The caller makes sure no container uses the image. Fails with an error
-// wrapping [agent.ErrImageNotFound] when the store has no such image.
-func (c *Client) RemoveImage(ctx context.Context, image agent.ImageID) error {
-	if err := c.checkOpen(); err != nil {
-		return err
-	}
-	ctx = namespaces.WithNamespace(ctx, c.namespace)
-	err := c.conn.ImageService().Delete(ctx, string(image))
-	if errdefs.IsNotFound(err) {
-		return crex.Newf(agent.ErrImageNotFound, "image %q is not in the store", image)
-	}
-	if err != nil {
-		return crex.Wrap(ErrContainer, err)
-	}
-	return nil
 }
 
 // Returns the image named id in the namespace of ctx.

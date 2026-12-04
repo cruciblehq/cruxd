@@ -37,23 +37,27 @@ var _ agent.Agent = (*Client)(nil)
 // The agent, implemented on containerd.
 //
 // A Client works within the agent's containerd namespace, which holds the
-// agent's image store and the containers created with
-// [Client.CreateContainer]. The Client keeps those containers in memory by
-// their identity. Each blueprint lives in a namespace of its own (see
-// [Client.blueprintNamespace]). A Client is opened with [New] and must be
-// closed when no longer needed. It keeps its own containerd connection. After
-// [Client.Close], every method fails with an error wrapping [agent.ErrClosed].
+// agent's image store and the containers created with [Client.CreateContainer].
+// Every such image and container belongs to a lease ([Client.CreateLease]).
+// The Client keeps leases and containers in memory by their identity. Each
+// blueprint lives in a namespace of its own (see [Client.blueprintNamespace]).
+// A Client is opened with [New] and must be closed when no longer needed. It
+// keeps its own containerd connection. After [Client.Close], every method fails
+// with an error wrapping [agent.ErrClosed].
 type Client struct {
 	conn           *containerd.Client                  // Containerd connection.
 	namespace      string                              // Containerd namespace for images and the containers created with [Client.CreateContainer].
 	blueprintDir   string                              // Directory holding the record of each blueprint.
+	cacheDir       string                              // Directory of the archive cache.
 	cache          *cache.Cache                        // Archive cache used when pulling services.
 	localResources bool                                // Whether services may be local resources.
 	restarts       retry.Strategy                      // Delay before each restart of a worker.
 	blueprintOps   sync.Mutex                          // Serializes creating, starting, stopping, restoring, and removing blueprints.
-	mu             sync.Mutex                          // Protects containers, blueprints, and whether each blueprint is started.
+	mu             sync.Mutex                          // Protects leases, containers, blueprints, and whether each blueprint is started.
+	leases         map[agent.LeaseID]*lease            // Leases created with [Client.CreateLease].
 	containers     map[agent.ContainerID]*container    // Containers created with [Client.CreateContainer].
 	blueprints     map[manifest.BlueprintID]*blueprint // Blueprints on the instance.
+	done           chan struct{}                       // Closed by [Client.Close] to stop the expiry of leases.
 	closed         atomic.Bool                         // Whether Close was called.
 }
 
@@ -92,16 +96,21 @@ func New(path, namespace, blueprintDir, cacheDir string, localResources bool) (*
 		conn.Close()
 		return nil, crex.Wrap(ErrPull, err)
 	}
-	return &Client{
+	c := &Client{
 		conn:           conn,
 		namespace:      namespace,
 		blueprintDir:   blueprintDir,
+		cacheDir:       cacheDir,
 		cache:          archives,
 		localResources: localResources,
 		restarts:       restarts,
+		leases:         make(map[agent.LeaseID]*lease),
 		containers:     make(map[agent.ContainerID]*container),
 		blueprints:     make(map[manifest.BlueprintID]*blueprint),
-	}, nil
+		done:           make(chan struct{}),
+	}
+	go c.expireLeases(c.done)
+	return c, nil
 }
 
 // Checks that containerd is serving requests.
@@ -125,8 +134,8 @@ func (c *Client) Health(ctx context.Context) error {
 	return nil
 }
 
-// Stops supervising blueprints, then closes the archive cache and the
-// containerd connection.
+// Stops expiring leases and supervising blueprints, then closes the archive
+// cache and the containerd connection.
 //
 // Does not affect images, containers, or blueprints. Workers keep running
 // without supervision until [Client.Restore] starts them again from their
@@ -137,6 +146,7 @@ func (c *Client) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	close(c.done)
 	c.blueprintOps.Lock()
 	defer c.blueprintOps.Unlock()
 	c.mu.Lock()

@@ -67,24 +67,33 @@ func (c *Client) removeBlueprintNamespace(ctx context.Context, ns string) error 
 	if err := c.removeContainers(ctx); err != nil {
 		return err
 	}
-	is := c.conn.ImageService()
-	imgs, err := is.List(ctx)
-	if err != nil {
-		return crex.Wrap(ErrBlueprint, err)
-	}
-	for _, img := range imgs {
-		if err := is.Delete(ctx, img.Name, images.SynchronousDelete()); err != nil && !errdefs.IsNotFound(err) {
-			return crex.Wrap(ErrBlueprint, err)
-		}
+	if err := c.removeImages(ctx); err != nil {
+		return err
 	}
 
 	// Content still waiting for garbage collection keeps the namespace, and
 	// the next Restore removes it.
-	err = c.conn.NamespaceService().Delete(ctx, ns)
+	err := c.conn.NamespaceService().Delete(ctx, ns)
 	if err != nil && !errdefs.IsNotFound(err) && !errdefs.IsFailedPrecondition(err) {
 		return crex.Wrap(ErrBlueprint, err)
 	}
 	return removeCgroup(filepath.Join(cgroupRoot, ns))
+}
+
+// Removes every image in the namespace of ctx, waiting for the garbage
+// collector to release its content.
+func (c *Client) removeImages(ctx context.Context) error {
+	is := c.conn.ImageService()
+	imgs, err := is.List(ctx)
+	if err != nil {
+		return crex.Wrap(ErrContainer, err)
+	}
+	for _, img := range imgs {
+		if err := is.Delete(ctx, img.Name, images.SynchronousDelete()); err != nil && !errdefs.IsNotFound(err) {
+			return crex.Wrap(ErrContainer, err)
+		}
+	}
+	return nil
 }
 
 // Removes every container, writable snapshot, and lease in the namespace of

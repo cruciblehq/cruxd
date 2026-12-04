@@ -39,6 +39,8 @@ func fail(w http.ResponseWriter, err error) {
 // other error is an internal error.
 func classify(err error) agent.ErrorCode {
 	switch {
+	case errors.Is(err, agent.ErrLeaseNotFound):
+		return agent.ErrorCodeLeaseNotFound
 	case errors.Is(err, agent.ErrImageNotFound):
 		return agent.ErrorCodeImageNotFound
 	case errors.Is(err, agent.ErrPathNotFound):

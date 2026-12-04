@@ -7,7 +7,8 @@ import (
 	"github.com/cruciblehq/utils-go/httpx"
 )
 
-// Creates a container from the image the request names.
+// Creates a container from the image the request names, held by the lease
+// the request path names.
 //
 // Answers 201 with the container and its path in the Location header.
 func (s *Server) createContainer(w http.ResponseWriter, r *http.Request) {
@@ -16,7 +17,7 @@ func (s *Server) createContainer(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	id, err := s.agent.CreateContainer(r.Context(), info.Image, info.Options)
+	id, err := s.agent.CreateContainer(r.Context(), leaseID(r), info.Image, info.Options)
 	if err != nil {
 		fail(w, err)
 		return

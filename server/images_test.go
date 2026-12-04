@@ -12,7 +12,7 @@ import (
 func TestImportImage(t *testing.T) {
 	a := &fakeAgent{}
 
-	w := serve(newServer(t, a), http.MethodPost, agent.ImageListPath(), agent.MediaTypeImageArchive.String(), []byte("archive"))
+	w := serve(newServer(t, a), http.MethodPost, agent.LeaseImageListPath("l1"), agent.MediaTypeImageArchive.String(), []byte("archive"))
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want %d", w.Code, http.StatusCreated)
 	}
@@ -27,15 +27,18 @@ func TestImportImage(t *testing.T) {
 	if a.body != "archive" {
 		t.Errorf("body = %q, want %q", a.body, "archive")
 	}
+	if a.lease != "l1" {
+		t.Errorf("lease = %q, want %q", a.lease, "l1")
+	}
 }
 
 func TestImportImageWrongMediaType(t *testing.T) {
-	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.ImageListPath(), agent.MediaTypeFileTree.String(), []byte("archive"))
+	w := serve(newServer(t, &fakeAgent{}), http.MethodPost, agent.LeaseImageListPath("l1"), agent.MediaTypeFileTree.String(), []byte("archive"))
 	checkError(t, w, agent.ErrorCodeBadRequest)
 }
 
 func TestImportImageClosed(t *testing.T) {
-	w := serve(newServer(t, &fakeAgent{err: agent.ErrClosed}), http.MethodPost, agent.ImageListPath(), agent.MediaTypeImageArchive.String(), []byte("archive"))
+	w := serve(newServer(t, &fakeAgent{err: agent.ErrClosed}), http.MethodPost, agent.LeaseImageListPath("l1"), agent.MediaTypeImageArchive.String(), []byte("archive"))
 	checkError(t, w, agent.ErrorCodeUnavailable)
 }
 
@@ -95,21 +98,4 @@ func TestReadImageConfig(t *testing.T) {
 	if cfg.User != "image" {
 		t.Errorf("User = %q, want %q", cfg.User, "image")
 	}
-}
-
-func TestRemoveImage(t *testing.T) {
-	a := &fakeAgent{}
-
-	w := serve(newServer(t, a), http.MethodDelete, agent.ImagePath("sha256:aaa"), "", nil)
-	if w.Code != http.StatusNoContent {
-		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
-	}
-	if a.image != "sha256:aaa" {
-		t.Errorf("image = %q, want %q", a.image, "sha256:aaa")
-	}
-}
-
-func TestRemoveImageNotFound(t *testing.T) {
-	w := serve(newServer(t, &fakeAgent{err: agent.ErrImageNotFound}), http.MethodDelete, agent.ImagePath("sha256:aaa"), "", nil)
-	checkError(t, w, agent.ErrorCodeImageNotFound)
 }

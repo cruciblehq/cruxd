@@ -14,7 +14,8 @@ import (
 // it by its digest when a service names that local resource frozen to the
 // digest, so the agent never reads the local file itself. Refused with an
 // error wrapping [agent.ErrUnsupportedLocalResource] when the agent does not
-// accept local resources. Returns the digest of the archive in the cache.
+// accept local resources. Returns the digest of the archive in the cache. The
+// package cache is trimmed afterwards ([Client.trimCache]).
 func (c *Client) ImportPackage(_ context.Context, r io.Reader) (string, error) {
 	if err := c.checkOpen(); err != nil {
 		return "", err
@@ -26,5 +27,6 @@ func (c *Client) ImportPackage(_ context.Context, r io.Reader) (string, error) {
 	if err != nil {
 		return "", crex.Wrap(ErrImport, err)
 	}
+	c.trimCache()
 	return entry.Digest, nil
 }
