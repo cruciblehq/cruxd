@@ -48,18 +48,42 @@ func (c *Client) CreateLease(_ context.Context) (agent.LeaseID, error) {
 // Removes the lease with its containers and images.
 //
 // Started containers are stopped first. An image that another lease also
-// holds stays. Every container and image is attempted, and the first failure
-// is returned. Fails with an error wrapping [agent.ErrLeaseNotFound] when
-// there is no such lease.
+// holds stays. Every container and image is attempted, and every failure is
+// returned. Fails with an error wrapping [agent.ErrLeaseNotFound] when there
+// is no such lease.
 func (c *Client) RemoveLease(ctx context.Context, id agent.LeaseID) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
+	ctrs, imgs, err := c.detachLease(id)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, ctr := range ctrs {
+		errs = append(errs, discardContainer(ctx, ctr))
+	}
+	is := c.conn.ImageService()
+	nsCtx := namespaces.WithNamespace(ctx, c.namespace)
+	for _, img := range imgs {
+		if err := is.Delete(nsCtx, string(img)); err != nil && !errdefs.IsNotFound(err) {
+			errs = append(errs, crex.Wrap(ErrContainer, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Forgets the lease id with its containers, and returns them with the images
+// of the lease that no other lease holds.
+//
+// Fails with an error wrapping [agent.ErrLeaseNotFound] when there is no such
+// lease.
+func (c *Client) detachLease(id agent.LeaseID) ([]*container, []agent.ImageID, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	l, ok := c.leases[id]
 	if !ok {
-		c.mu.Unlock()
-		return crex.Newf(agent.ErrLeaseNotFound, "lease %q is not on the instance", id)
+		return nil, nil, crex.Newf(agent.ErrLeaseNotFound, "lease %q is not on the instance", id)
 	}
 	delete(c.leases, id)
 	ctrs := make([]*container, 0, len(l.containers))
@@ -75,30 +99,15 @@ func (c *Client) RemoveLease(ctx context.Context, id agent.LeaseID) error {
 			imgs = append(imgs, img)
 		}
 	}
-	c.mu.Unlock()
+	return ctrs, imgs, nil
+}
 
-	var first error
-	keep := func(err error) {
-		if first == nil {
-			first = err
-		}
+// Stops ctr when it is started, then removes it.
+func discardContainer(ctx context.Context, ctr *container) error {
+	if err := ctr.stop(ctx); err != nil && !errors.Is(err, agent.ErrContainerNotStarted) {
+		return err
 	}
-	for _, ctr := range ctrs {
-		if err := ctr.stop(ctx); err != nil && !errors.Is(err, agent.ErrContainerNotStarted) {
-			keep(err)
-		}
-		if err := ctr.remove(ctx); err != nil {
-			keep(err)
-		}
-	}
-	is := c.conn.ImageService()
-	nsCtx := namespaces.WithNamespace(ctx, c.namespace)
-	for _, img := range imgs {
-		if err := is.Delete(nsCtx, string(img)); err != nil && !errdefs.IsNotFound(err) {
-			keep(crex.Wrap(ErrContainer, err))
-		}
-	}
-	return first
+	return ctr.remove(ctx)
 }
 
 // Whether a lease holds the image. The caller holds c.mu.

@@ -36,6 +36,37 @@ func TestRemoveLeaseNotFound(t *testing.T) {
 	}
 }
 
+func TestDetachLeaseKeepsSharedImages(t *testing.T) {
+	c := testClient(t)
+	id := addContainer(t, c, false)
+	removed := c.containers[id].lease
+	other, err := c.CreateLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.holdImage(removed, "sha256:own")
+	c.holdImage(removed, "sha256:shared")
+	c.holdImage(other, "sha256:shared")
+
+	ctrs, imgs, err := c.detachLease(removed)
+	if err != nil {
+		t.Fatalf("detachLease() = %v, want nil", err)
+	}
+
+	if len(ctrs) != 1 || ctrs[0].id != id {
+		t.Errorf("containers = %v, want [%s]", ctrs, id)
+	}
+	if len(imgs) != 1 || imgs[0] != "sha256:own" {
+		t.Errorf("images = %v, want [sha256:own]", imgs)
+	}
+	if _, ok := c.leases[removed]; ok {
+		t.Error("lease still known after detachLease")
+	}
+	if _, ok := c.containers[id]; ok {
+		t.Error("container still known after detachLease")
+	}
+}
+
 func TestImportImageLeaseNotFound(t *testing.T) {
 	c := testClient(t)
 	if _, err := c.ImportImage(context.Background(), "missing", nil); !errors.Is(err, agent.ErrLeaseNotFound) {
